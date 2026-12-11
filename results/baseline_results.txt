@@ -1,0 +1,16 @@
+TrustShield - Random Forest Baseline
+
+Dataset: Elliptic Bitcoin
+Model: Random Forest
+Features: 165
+
+Fraud Precision: 0.9065
+Fraud Recall: 0.7248
+Fraud F1 Score: 0.8055
+Average Precision: 0.7951
+Accuracy: 0.9773
+
+True Negatives: 15506
+False Positives: 81
+False Negatives: 298
+True Positives: 785

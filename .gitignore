@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environment
+.venv/
+venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Datasets
+data/raw/
+data/processed/
+
+# Model checkpoints
+models/*.pt
+models/*.pth
+models/*.pkl
+
+# Environment secrets
+.env
+
+# IDE
+.vscode/
