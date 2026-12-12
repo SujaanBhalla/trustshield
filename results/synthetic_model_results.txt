@@ -1,0 +1,52 @@
+====================================================================
+TrustShield â€” Digital Fraud Intelligence
+Synthetic Bitcoin Transaction Fraud Detection â€” Model Evaluation
+====================================================================
+Evaluation Timestamp (UTC) : 2026-12-12T18:01:46Z
+Dataset Source             : synthetic_bitcoin_transactions.csv
+Total Samples              : 10,000
+Train / Test Split         : 8,000 / 2,000 (Stratified, test_size=0.2)
+Model                      : RandomForestClassifier (n_estimators=250, random_state=42)
+
+--- Core Fraud Class (1) Metrics ---
+Precision                  : 0.9673
+Recall                     : 0.9480
+F1-Score                   : 0.9576
+Average Precision (PR-AUC) : 0.9917
+ROC-AUC                    : 0.9987
+
+--- Confusion Matrix (Test Set) ---
+True Negatives  (Legit -> Legit) : 1742
+False Positives (Legit -> Fraud) : 8
+False Negatives (Fraud -> Legit) : 13
+True Positives  (Fraud -> Fraud) : 237
+
+Matrix Grid [[TN, FP], [FN, TP]]:
+[[1742, 8],
+ [13, 237]]
+
+--- Detailed Classification Report ---
+precision    recall  f1-score   support
+
+Legitimate (0)     0.9926    0.9954    0.9940      1750
+Fraudulent (1)     0.9673    0.9480    0.9576       250
+
+      accuracy                         0.9895      2000
+     macro avg     0.9800    0.9717    0.9758      2000
+  weighted avg     0.9894    0.9895    0.9895      2000
+
+--- Feature Importances ---
+sender_risk_score              : 0.2520
+receiver_risk_score            : 0.2473
+suspicious_pattern_score       : 0.1554
+network_degree                 : 0.1013
+transaction_velocity           : 0.0773
+transaction_frequency          : 0.0485
+unique_counterparty_count      : 0.0456
+transaction_amount             : 0.0349
+average_transaction_amount     : 0.0154
+tx_hour_cos                    : 0.0106
+is_off_peak_utc                : 0.0047
+tx_hour_sin                    : 0.0041
+tx_day_of_week                 : 0.0029
+====================================================================

@@ -17,11 +17,16 @@ a model output. The GraphSAGE checkpoint is not loaded or retrained here.
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import joblib
 import networkx as nx
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from sklearn.metrics import confusion_matrix
+from sklearn.model_selection import train_test_split
 
 import loaders
 
@@ -98,6 +103,67 @@ def get_importances():
 @st.cache_data(show_spinner=False)
 def get_results():
     return loaders.load_stored_results()
+
+
+@st.cache_resource(show_spinner="Loading synthetic fraud evaluation...")
+def get_synthetic_evaluation():
+    """Load and evaluate the synthetic model on its original held-out split."""
+    project_root = Path(__file__).resolve().parent.parent
+    model_path = project_root / "models" / "synthetic_random_forest.joblib"
+    data_path = project_root / "data" / "processed" / "synthetic_bitcoin_transactions.csv"
+
+    if not model_path.exists():
+        raise FileNotFoundError(f"Synthetic model not found: {model_path}")
+    if not data_path.exists():
+        raise FileNotFoundError(f"Synthetic dataset not found: {data_path}")
+
+    bundle = joblib.load(model_path)
+    frame = pd.read_csv(data_path)
+
+    # Make the project root importable when Streamlit is launched with
+    # ``streamlit run dashboard/app.py``. This keeps the training script as the
+    # single source of truth for synthetic feature engineering.
+    import sys
+
+    if str(project_root) not in sys.path:
+        sys.path.insert(0, str(project_root))
+
+    # Use the same feature engineering and split settings as the training script.
+    from src.training.train_synthetic_model import extract_row_level_features
+
+    features = extract_row_level_features(frame)
+    target = frame[bundle["target_column"]].astype(int)
+    _, X_test, _, y_test = train_test_split(
+        features,
+        target,
+        test_size=0.20,
+        stratify=target,
+        random_state=bundle["random_seed"],
+    )
+
+    model = bundle["model"]
+    predictions = model.predict(X_test)
+    matrix = confusion_matrix(y_test, predictions, labels=[0, 1])
+    importance = pd.DataFrame(
+        {
+            "feature": bundle["feature_columns"],
+            "importance": model.feature_importances_,
+        }
+    ).sort_values("importance", ascending=False)
+
+    metrics = dict(bundle["metrics"])
+    metrics["accuracy"] = float((predictions == y_test).mean())
+
+    return {
+        "bundle": bundle,
+        "metrics": metrics,
+        "confusion_matrix": matrix,
+        "importance": importance,
+        "total_rows": int(len(frame)),
+        "fraud_rows": int((target == 1).sum()),
+        "legit_rows": int((target == 0).sum()),
+        "test_rows": int(len(y_test)),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -246,6 +312,141 @@ def network_figure(order, edges, scores, y, time_steps, tx_ids, center, colour_m
 
 
 # ---------------------------------------------------------------------------
+# Dashboard mode selector
+# ---------------------------------------------------------------------------
+with st.sidebar:
+    st.header("Dashboard mode")
+    dashboard_mode = st.radio(
+        "Choose a mode",
+        ("Synthetic Demo", "Elliptic Research"),
+        index=0,
+    )
+
+if dashboard_mode == "Synthetic Demo":
+    st.title("🛡️ TrustShield")
+    st.caption("Digital Fraud Intelligence · Synthetic Demo Mode")
+
+    st.info(
+        "This mode uses an independently generated synthetic transaction "
+        "dataset and its separately trained Random Forest model. "
+        "It does not load the Elliptic dataset or its restricted artifacts."
+    )
+
+    try:
+        synthetic = get_synthetic_evaluation()
+    except (FileNotFoundError, KeyError, ValueError, ImportError) as exc:
+        st.error(f"Synthetic evaluation artifacts are unavailable: {exc}")
+        st.stop()
+
+    metrics = synthetic["metrics"]
+
+    metric_columns = st.columns(5)
+    metric_items = (
+        ("Precision", metrics["precision"]),
+        ("Recall", metrics["recall"]),
+        ("F1-score", metrics["f1_score"]),
+        ("PR-AUC", metrics["average_precision_pr_auc"]),
+        ("ROC-AUC", metrics["roc_auc"]),
+    )
+
+    for column, (label, value) in zip(metric_columns, metric_items):
+        column.metric(label, f"{value:.2%}")
+
+    accuracy_col, sample_col, model_col = st.columns(3)
+    accuracy_col.metric("Accuracy", f"{metrics['accuracy']:.2%}")
+    sample_col.metric(
+        "Synthetic transactions", format_int(synthetic["total_rows"])
+    )
+    model_col.metric("Held-out test rows", format_int(synthetic["test_rows"]))
+
+    left, right = st.columns(2)
+
+    with left:
+        matrix = synthetic["confusion_matrix"]
+        fig = go.Figure(
+            go.Heatmap(
+                z=matrix,
+                x=["Predicted legitimate", "Predicted fraud"],
+                y=["Actually legitimate", "Actually fraud"],
+                colorscale="Blues",
+                text=[[format_int(v) for v in row] for row in matrix],
+                texttemplate="%{text}",
+                showscale=False,
+            )
+        )
+        fig.update_layout(
+            title="Synthetic test-set confusion matrix",
+            template="plotly_white",
+            height=320,
+            yaxis=dict(autorange="reversed"),
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+    with right:
+        st.markdown("**Dataset composition**")
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Class": ["Legitimate", "Fraudulent"],
+                    "Transactions": [
+                        synthetic["legit_rows"],
+                        synthetic["fraud_rows"],
+                    ],
+                    "Share": [
+                        synthetic["legit_rows"] / synthetic["total_rows"],
+                        synthetic["fraud_rows"] / synthetic["total_rows"],
+                    ],
+                }
+            ).assign(
+                Share=lambda table: table["Share"].map(
+                    lambda value: f"{value:.2%}"
+                )
+            ),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+        st.caption(
+            f"Random Forest · 250 estimators · seed "
+            f"{synthetic['bundle']['random_seed']} · "
+            f"trained {synthetic['bundle']['trained_at_utc']}."
+        )
+
+    st.subheader("Feature importance")
+    importance = synthetic["importance"].head(13).sort_values("importance")
+
+    importance_figure = go.Figure(
+        go.Bar(
+            x=importance["importance"],
+            y=importance["feature"],
+            orientation="h",
+            marker_color="#4c78a8",
+            text=importance["importance"].map(lambda value: f"{value:.3f}"),
+            textposition="outside",
+        )
+    )
+    importance_figure.update_layout(
+        template="plotly_white",
+        height=480,
+        margin=dict(l=10, r=55, t=25, b=10),
+        xaxis_title="Feature importance",
+        yaxis_title="",
+    )
+    st.plotly_chart(importance_figure, use_container_width=True)
+
+    st.warning(
+        "**Research/demo limitation:** These metrics describe performance "
+        "on an artificially generated dataset with patterns designed into "
+        "its class distributions. They do not establish real-world Bitcoin "
+        "fraud detection accuracy or generalisation to live transactions."
+    )
+
+    st.caption("TrustShield · Synthetic Demo · Not a live fraud detection system.")
+
+    st.stop()
+
+
+# ---------------------------------------------------------------------------
 # Header
 # ---------------------------------------------------------------------------
 data = get_graph()
@@ -377,9 +578,17 @@ tabs = st.tabs(
         "Risk scoring",
         "Suspicious transactions",
         "Network",
+        "Synthetic model evaluation",
     ]
 )
-overview_tab, performance_tab, scoring_tab, suspicious_tab, network_tab = tabs
+(
+    overview_tab,
+    performance_tab,
+    scoring_tab,
+    suspicious_tab,
+    network_tab,
+    synthetic_tab,
+) = tabs
 
 
 # ---------------------------------------------------------------------------
@@ -871,6 +1080,111 @@ with network_tab:
             }
         )
         st.dataframe(view, hide_index=True)
+
+# ---------------------------------------------------------------------------
+# Synthetic model evaluation (separate from the Elliptic model)
+# ---------------------------------------------------------------------------
+with synthetic_tab:
+    st.subheader("Synthetic fraud model evaluation")
+    st.caption(
+        "A separate Random Forest trained and evaluated on TrustShield's "
+        "synthetic transaction dataset. These results are not comparable to "
+        "the Elliptic model results above."
+    )
+
+    try:
+        synthetic = get_synthetic_evaluation()
+    except (FileNotFoundError, KeyError, ValueError, ImportError) as exc:
+        st.error(
+            f"Synthetic evaluation artifacts are unavailable: {exc}\n\n"
+            "Generate the synthetic dataset and model locally using the "
+            "scripts in `src/training/`."
+        )
+    else:
+        metrics = synthetic["metrics"]
+        metric_columns = st.columns(5)
+        metric_items = (
+            ("Precision", metrics["precision"]),
+            ("Recall", metrics["recall"]),
+            ("F1-score", metrics["f1_score"]),
+            ("PR-AUC", metrics["average_precision_pr_auc"]),
+            ("ROC-AUC", metrics["roc_auc"]),
+        )
+        for column, (label, value) in zip(metric_columns, metric_items):
+            column.metric(label, f"{value:.2%}")
+
+        accuracy_col, sample_col, model_col = st.columns(3)
+        accuracy_col.metric("Accuracy", f"{metrics['accuracy']:.2%}")
+        sample_col.metric("Synthetic transactions", format_int(synthetic["total_rows"]))
+        model_col.metric("Held-out test rows", format_int(synthetic["test_rows"]))
+
+        left, right = st.columns(2)
+        with left:
+            st.plotly_chart(
+                confusion_figure(
+                    {
+                        "true_negatives": int(synthetic["confusion_matrix"][0, 0]),
+                        "false_positives": int(synthetic["confusion_matrix"][0, 1]),
+                        "false_negatives": int(synthetic["confusion_matrix"][1, 0]),
+                        "true_positives": int(synthetic["confusion_matrix"][1, 1]),
+                    },
+                    "Synthetic test-set confusion matrix",
+                ),
+                use_container_width=True,
+            )
+        with right:
+            st.markdown("**Dataset composition**")
+            st.dataframe(
+                pd.DataFrame(
+                    {
+                        "Class": ["Legitimate", "Fraudulent"],
+                        "Transactions": [
+                            synthetic["legit_rows"],
+                            synthetic["fraud_rows"],
+                        ],
+                        "Share": [
+                            synthetic["legit_rows"] / synthetic["total_rows"],
+                            synthetic["fraud_rows"] / synthetic["total_rows"],
+                        ],
+                    }
+                ).assign(Share=lambda table: table["Share"].map(lambda value: f"{value:.2%}")),
+                hide_index=True,
+                use_container_width=True,
+            )
+            st.caption(
+                f"Random Forest · 250 estimators · seed "
+                f"{synthetic['bundle']['random_seed']} · "
+                f"trained {synthetic['bundle']['trained_at_utc']}."
+            )
+
+        st.subheader("Feature importance")
+        importance = synthetic["importance"].head(13).sort_values("importance")
+        importance_figure = go.Figure(
+            go.Bar(
+                x=importance["importance"],
+                y=importance["feature"],
+                orientation="h",
+                marker_color="#4c78a8",
+                text=importance["importance"].map(lambda value: f"{value:.3f}"),
+                textposition="outside",
+            )
+        )
+        importance_figure.update_layout(
+            template="plotly_white",
+            height=480,
+            margin=dict(l=10, r=55, t=25, b=10),
+            xaxis_title="Feature importance",
+            yaxis_title="",
+        )
+        st.plotly_chart(importance_figure, use_container_width=True)
+
+        st.warning(
+            "**Research/demo limitation:** These metrics describe performance "
+            "on an artificially generated dataset with patterns designed into "
+            "its class distributions. They do not establish real-world Bitcoin "
+            "fraud detection accuracy or generalisation to live transactions."
+        )
+
 
 st.divider()
 st.caption(
