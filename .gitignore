@@ -18,6 +18,8 @@ data/processed/
 models/*.pt
 models/*.pth
 models/*.pkl
+models/*.joblib
+models/rf_feature_importance.csv
 
 # Environment secrets
 .env
