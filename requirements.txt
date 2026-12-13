@@ -1,16 +1,17 @@
-# TrustShield runtime and dashboard dependencies.
-# Versions below are the ones this project was built and tested with.
-# torch is installed CPU-only here; on a CUDA machine install the matching
-# CUDA build from https://pytorch.org/get-started/locally/ instead.
+# TrustShield dashboard dependencies.
+#
+# This is the file Streamlit Community Cloud installs, so it holds only what the
+# deployed app needs: the Synthetic Demo trains its Random Forest at startup and
+# never touches PyTorch or the licensed Elliptic dataset. Versions are pinned to
+# the stack this project was built and tested with.
+#
+# Elliptic Research mode needs the extras in requirements-elliptic.txt as well:
+#     pip install -r requirements-elliptic.txt
 
-torch>=2.15
-torch-geometric>=2.8
-scikit-learn>=1.10
-joblib>=1.6
-numpy>=2.5
-pandas>=3.1
-
-# Dashboard
-streamlit>=1.68
-plotly>=7.2
-networkx>=3.7
+streamlit==1.68.0
+plotly==7.2.0
+networkx==3.7
+scikit-learn==1.10.0
+joblib==1.6.0
+numpy==2.5.5
+pandas==3.1.2

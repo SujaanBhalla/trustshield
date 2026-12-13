@@ -24,6 +24,7 @@ Bitcoin transaction id of node ``i``.
 from __future__ import annotations
 
 import re
+from importlib.util import find_spec
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +34,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ELLIPTIC_ROOT = ROOT / "data" / "raw" / "elliptic"
 RAW_DIR = ELLIPTIC_ROOT / "raw"
 FEATURES_CSV = RAW_DIR / "elliptic_txs_features.csv"
+CLASSES_CSV = RAW_DIR / "elliptic_txs_classes.csv"
+EDGELIST_CSV = RAW_DIR / "elliptic_txs_edgelist.csv"
 
 CACHE_DIR = ROOT / "data" / "processed" / "dashboard"
 META_PATH = CACHE_DIR / "tx_metadata.npz"
@@ -80,10 +83,46 @@ _COUNT_KEYS = {"true_negatives", "false_positives", "false_negatives", "true_pos
 
 
 # --------------------------------------------------------------------------
+# Preflight: what Elliptic Research mode needs before anything is loaded
+# --------------------------------------------------------------------------
+def elliptic_missing_files() -> list[str]:
+    """The licensed Elliptic files this checkout does not contain."""
+    required = (
+        (FEATURES_CSV, "data/raw/elliptic/raw/elliptic_txs_features.csv"),
+        (CLASSES_CSV, "data/raw/elliptic/raw/elliptic_txs_classes.csv"),
+        (EDGELIST_CSV, "data/raw/elliptic/raw/elliptic_txs_edgelist.csv"),
+    )
+    return [name for path, name in required if not path.exists()]
+
+
+def elliptic_missing_artifacts() -> list[str]:
+    """Everything Elliptic Research mode needs before it can render.
+
+    Checked before the graph is loaded, so a deployment without the licensed
+    dataset explains itself instead of crashing. ``MODEL_PATH`` is read from the
+    module global so tests and local setups can point it elsewhere.
+    """
+    missing = elliptic_missing_files()
+    if not MODEL_PATH.exists():
+        missing.append("models/random_forest.joblib")
+    # find_spec only checks that the package exists: torch is never imported
+    # just to render a status message.
+    if find_spec("torch") is None or find_spec("torch_geometric") is None:
+        missing.append(
+            "torch + torch-geometric (pip install -r requirements-elliptic.txt)"
+        )
+    return missing
+
+
+# --------------------------------------------------------------------------
 # Graph
 # --------------------------------------------------------------------------
 def load_graph():
     """Load the Elliptic graph (203,769 nodes, 234,355 edges) from disk."""
+    missing = elliptic_missing_files()
+    if missing:
+        raise FileNotFoundError("Elliptic raw files are missing: " + ", ".join(missing))
+
     from torch_geometric.datasets import EllipticBitcoinDataset
 
     return EllipticBitcoinDataset(root=str(ELLIPTIC_ROOT))[0]

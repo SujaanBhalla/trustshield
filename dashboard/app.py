@@ -1,8 +1,18 @@
-"""TrustShield - fraud intelligence dashboard for the Elliptic Bitcoin dataset.
+"""TrustShield - fraud intelligence dashboard.
 
 Run with:  .venv\\Scripts\\python.exe -m streamlit run dashboard/app.py
 
-Everything shown here comes from real artifacts on disk:
+Two independent modes:
+
+* **Synthetic Demo** (the default) - a synthetic transaction dataset and its own
+  Random Forest, rebuilt from ``src/training`` with the committed seed and split.
+  It needs no Elliptic artifact at all, which is what makes it deployable on
+  Streamlit Community Cloud. Its metrics are synthetic-only and say so.
+* **Elliptic Research** - the licensed Elliptic Bitcoin dataset. Its artifacts
+  are checked and loaded lazily, only when this mode is selected, so a
+  deployment without the licensed files explains itself instead of crashing.
+
+In research mode everything shown here comes from real artifacts on disk:
 
 * the Elliptic graph itself (203,769 transactions, 234,355 payment edges),
 * ``models/random_forest.joblib`` trained by ``src.training.baseline``,
@@ -10,25 +20,31 @@ Everything shown here comes from real artifacts on disk:
   evaluation reports those scripts wrote,
 * ``models/rf_feature_importance.csv`` written alongside the model.
 
-Nothing is simulated: graph edges are real payment flows, scores come from the
-saved forest, and dataset labels are always labelled as ground truth, never as
-a model output. The GraphSAGE checkpoint is not loaded or retrained here.
+In research mode nothing is simulated: graph edges are real payment flows,
+scores come from the saved forest, and dataset labels are always labelled as
+ground truth, never as a model output. The GraphSAGE checkpoint is not loaded
+or retrained here.
 """
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
-import joblib
 import networkx as nx
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-from sklearn.metrics import confusion_matrix
-from sklearn.model_selection import train_test_split
 
-import loaders
+# ``streamlit run dashboard/app.py`` executes from the repository root, so put
+# this file's directory on sys.path before importing the dashboard modules.
+DASHBOARD_DIR = Path(__file__).resolve().parent
+if str(DASHBOARD_DIR) not in sys.path:
+    sys.path.insert(0, str(DASHBOARD_DIR))
+
+import loaders  # noqa: E402 - needs the sys.path bootstrap above
+import synthetic  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Presentation constants
@@ -105,65 +121,17 @@ def get_results():
     return loaders.load_stored_results()
 
 
-@st.cache_resource(show_spinner="Loading synthetic fraud evaluation...")
+@st.cache_resource(show_spinner="Preparing the synthetic demo model...")
 def get_synthetic_evaluation():
-    """Load and evaluate the synthetic model on its original held-out split."""
-    project_root = Path(__file__).resolve().parent.parent
-    model_path = project_root / "models" / "synthetic_random_forest.joblib"
-    data_path = project_root / "data" / "processed" / "synthetic_bitcoin_transactions.csv"
+    """Saved synthetic artifacts when present, deterministic rebuild otherwise.
 
-    if not model_path.exists():
-        raise FileNotFoundError(f"Synthetic model not found: {model_path}")
-    if not data_path.exists():
-        raise FileNotFoundError(f"Synthetic dataset not found: {data_path}")
-
-    bundle = joblib.load(model_path)
-    frame = pd.read_csv(data_path)
-
-    # Make the project root importable when Streamlit is launched with
-    # ``streamlit run dashboard/app.py``. This keeps the training script as the
-    # single source of truth for synthetic feature engineering.
-    import sys
-
-    if str(project_root) not in sys.path:
-        sys.path.insert(0, str(project_root))
-
-    # Use the same feature engineering and split settings as the training script.
-    from src.training.train_synthetic_model import extract_row_level_features
-
-    features = extract_row_level_features(frame)
-    target = frame[bundle["target_column"]].astype(int)
-    _, X_test, _, y_test = train_test_split(
-        features,
-        target,
-        test_size=0.20,
-        stratify=target,
-        random_state=bundle["random_seed"],
-    )
-
-    model = bundle["model"]
-    predictions = model.predict(X_test)
-    matrix = confusion_matrix(y_test, predictions, labels=[0, 1])
-    importance = pd.DataFrame(
-        {
-            "feature": bundle["feature_columns"],
-            "importance": model.feature_importances_,
-        }
-    ).sort_values("importance", ascending=False)
-
-    metrics = dict(bundle["metrics"])
-    metrics["accuracy"] = float((predictions == y_test).mean())
-
-    return {
-        "bundle": bundle,
-        "metrics": metrics,
-        "confusion_matrix": matrix,
-        "importance": importance,
-        "total_rows": int(len(frame)),
-        "fraud_rows": int((target == 1).sum()),
-        "legit_rows": int((target == 0).sum()),
-        "test_rows": int(len(y_test)),
-    }
+    ``dashboard.synthetic`` reuses ``src.training``'s own generator, feature
+    engineering, split and Random Forest configuration, so the model built in
+    memory is the same one the training script saves - and it needs no Elliptic
+    artifact at all. Caching keeps that work to once per server process instead
+    of once per rerun.
+    """
+    return synthetic.load_or_build()
 
 
 # ---------------------------------------------------------------------------
@@ -320,6 +288,8 @@ with st.sidebar:
         "Choose a mode",
         ("Synthetic Demo", "Elliptic Research"),
         index=0,
+        help="Synthetic Demo runs anywhere. Elliptic Research needs the licensed "
+        "dataset and its trained model on this machine.",
     )
 
 if dashboard_mode == "Synthetic Demo":
@@ -332,13 +302,26 @@ if dashboard_mode == "Synthetic Demo":
         "It does not load the Elliptic dataset or its restricted artifacts."
     )
 
+    elliptic_missing = loaders.elliptic_missing_files()
+    with st.sidebar:
+        st.header("Elliptic Research")
+        if elliptic_missing:
+            st.caption(
+                "Unavailable here: the licensed dataset and its derived "
+                f"artifacts are not in this checkout ({len(elliptic_missing)} "
+                "of 3 Elliptic data files missing). The Synthetic Demo above "
+                "is unaffected."
+            )
+        else:
+            st.caption("Available: the licensed Elliptic artifacts were found.")
+
     try:
-        synthetic = get_synthetic_evaluation()
+        demo = get_synthetic_evaluation()
     except (FileNotFoundError, KeyError, ValueError, ImportError) as exc:
         st.error(f"Synthetic evaluation artifacts are unavailable: {exc}")
         st.stop()
 
-    metrics = synthetic["metrics"]
+    metrics = demo["metrics"]
 
     metric_columns = st.columns(5)
     metric_items = (
@@ -355,14 +338,14 @@ if dashboard_mode == "Synthetic Demo":
     accuracy_col, sample_col, model_col = st.columns(3)
     accuracy_col.metric("Accuracy", f"{metrics['accuracy']:.2%}")
     sample_col.metric(
-        "Synthetic transactions", format_int(synthetic["total_rows"])
+        "Synthetic transactions", format_int(demo["total_rows"])
     )
-    model_col.metric("Held-out test rows", format_int(synthetic["test_rows"]))
+    model_col.metric("Held-out test rows", format_int(demo["test_rows"]))
 
     left, right = st.columns(2)
 
     with left:
-        matrix = synthetic["confusion_matrix"]
+        matrix = demo["confusion_matrix"]
         fig = go.Figure(
             go.Heatmap(
                 z=matrix,
@@ -380,7 +363,7 @@ if dashboard_mode == "Synthetic Demo":
             height=320,
             yaxis=dict(autorange="reversed"),
         )
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
     with right:
         st.markdown("**Dataset composition**")
@@ -389,12 +372,12 @@ if dashboard_mode == "Synthetic Demo":
                 {
                     "Class": ["Legitimate", "Fraudulent"],
                     "Transactions": [
-                        synthetic["legit_rows"],
-                        synthetic["fraud_rows"],
+                        demo["legit_rows"],
+                        demo["fraud_rows"],
                     ],
                     "Share": [
-                        synthetic["legit_rows"] / synthetic["total_rows"],
-                        synthetic["fraud_rows"] / synthetic["total_rows"],
+                        demo["legit_rows"] / demo["total_rows"],
+                        demo["fraud_rows"] / demo["total_rows"],
                     ],
                 }
             ).assign(
@@ -403,17 +386,18 @@ if dashboard_mode == "Synthetic Demo":
                 )
             ),
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
         )
 
         st.caption(
-            f"Random Forest · 250 estimators · seed "
-            f"{synthetic['bundle']['random_seed']} · "
-            f"trained {synthetic['bundle']['trained_at_utc']}."
+            f"Random Forest · {len(demo['bundle']['model'].estimators_)} "
+            f"estimators · seed {demo['bundle']['random_seed']} · "
+            f"{'saved artifact' if demo['source'] == 'disk' else 'regenerated in this session'} "
+            f"· trained {demo['bundle']['trained_at_utc']}."
         )
 
     st.subheader("Feature importance")
-    importance = synthetic["importance"].head(13).sort_values("importance")
+    importance = demo["importance"].head(13).sort_values("importance")
 
     importance_figure = go.Figure(
         go.Bar(
@@ -432,7 +416,7 @@ if dashboard_mode == "Synthetic Demo":
         xaxis_title="Feature importance",
         yaxis_title="",
     )
-    st.plotly_chart(importance_figure, use_container_width=True)
+    st.plotly_chart(importance_figure, width="stretch")
 
     st.warning(
         "**Research/demo limitation:** These metrics describe performance "
@@ -447,18 +431,55 @@ if dashboard_mode == "Synthetic Demo":
 
 
 # ---------------------------------------------------------------------------
+# Elliptic Research: check the licensed artifacts before loading anything
+# ---------------------------------------------------------------------------
+missing_elliptic = loaders.elliptic_missing_artifacts()
+if missing_elliptic:
+    st.title("🛡️ TrustShield")
+    st.caption("Digital Fraud Intelligence · Elliptic Research Mode")
+    st.error(
+        "**Elliptic Research mode is not available in this deployment.** "
+        "It needs the licensed Elliptic Bitcoin dataset and the Random Forest "
+        "trained on it. Neither is published with this repository: the dataset "
+        "is distributed under its own licence, and the model and cache files "
+        "are generated locally from it."
+    )
+    st.markdown("**Missing artifacts**")
+    for item in missing_elliptic:
+        st.markdown(f"- `{item}`")
+    st.info(
+        "To enable this mode, run TrustShield from a checkout that has the "
+        "licensed files:\n\n"
+        "```bat\n"
+        "pip install -r requirements-elliptic.txt\n"
+        "python -m src.training.baseline\n"
+        "python -m streamlit run dashboard/app.py\n"
+        "```\n\n"
+        "Place `elliptic_txs_features.csv`, `elliptic_txs_classes.csv` and "
+        "`elliptic_txs_edgelist.csv` in `data/raw/elliptic/raw/` first."
+    )
+    st.markdown(
+        "The **Synthetic Demo** mode in the sidebar is fully functional here "
+        "and needs none of these files."
+    )
+    st.stop()
+
+
+# ---------------------------------------------------------------------------
 # Header
 # ---------------------------------------------------------------------------
-data = get_graph()
-y = loaders.labels(data)
-train_mask = data.train_mask.cpu().numpy()
-test_mask = data.test_mask.cpu().numpy()
-tx_ids, time_steps, txid_lookup = get_metadata()
 try:
+    data = get_graph()
+    y = loaders.labels(data)
+    train_mask = data.train_mask.cpu().numpy()
+    test_mask = data.test_mask.cpu().numpy()
+    tx_ids, time_steps, txid_lookup = get_metadata()
     scores = get_scores()
-except FileNotFoundError as exc:
+except (ImportError, OSError, RuntimeError) as exc:
     st.error(
-        f"{exc}\n\nThe dashboard cannot score transactions without the saved model."
+        "The Elliptic artifacts could not be loaded, so this mode is disabled:"
+        f"\n\n`{exc}`\n\nUse **Synthetic Demo** in the sidebar - it needs no "
+        "licensed data."
     )
     st.stop()
 counts = label_counts(y)
@@ -1093,7 +1114,7 @@ with synthetic_tab:
     )
 
     try:
-        synthetic = get_synthetic_evaluation()
+        demo = get_synthetic_evaluation()
     except (FileNotFoundError, KeyError, ValueError, ImportError) as exc:
         st.error(
             f"Synthetic evaluation artifacts are unavailable: {exc}\n\n"
@@ -1101,7 +1122,7 @@ with synthetic_tab:
             "scripts in `src/training/`."
         )
     else:
-        metrics = synthetic["metrics"]
+        metrics = demo["metrics"]
         metric_columns = st.columns(5)
         metric_items = (
             ("Precision", metrics["precision"]),
@@ -1115,22 +1136,22 @@ with synthetic_tab:
 
         accuracy_col, sample_col, model_col = st.columns(3)
         accuracy_col.metric("Accuracy", f"{metrics['accuracy']:.2%}")
-        sample_col.metric("Synthetic transactions", format_int(synthetic["total_rows"]))
-        model_col.metric("Held-out test rows", format_int(synthetic["test_rows"]))
+        sample_col.metric("Synthetic transactions", format_int(demo["total_rows"]))
+        model_col.metric("Held-out test rows", format_int(demo["test_rows"]))
 
         left, right = st.columns(2)
         with left:
             st.plotly_chart(
                 confusion_figure(
                     {
-                        "true_negatives": int(synthetic["confusion_matrix"][0, 0]),
-                        "false_positives": int(synthetic["confusion_matrix"][0, 1]),
-                        "false_negatives": int(synthetic["confusion_matrix"][1, 0]),
-                        "true_positives": int(synthetic["confusion_matrix"][1, 1]),
+                        "true_negatives": int(demo["confusion_matrix"][0, 0]),
+                        "false_positives": int(demo["confusion_matrix"][0, 1]),
+                        "false_negatives": int(demo["confusion_matrix"][1, 0]),
+                        "true_positives": int(demo["confusion_matrix"][1, 1]),
                     },
                     "Synthetic test-set confusion matrix",
                 ),
-                use_container_width=True,
+                width="stretch",
             )
         with right:
             st.markdown("**Dataset composition**")
@@ -1139,26 +1160,27 @@ with synthetic_tab:
                     {
                         "Class": ["Legitimate", "Fraudulent"],
                         "Transactions": [
-                            synthetic["legit_rows"],
-                            synthetic["fraud_rows"],
+                            demo["legit_rows"],
+                            demo["fraud_rows"],
                         ],
                         "Share": [
-                            synthetic["legit_rows"] / synthetic["total_rows"],
-                            synthetic["fraud_rows"] / synthetic["total_rows"],
+                            demo["legit_rows"] / demo["total_rows"],
+                            demo["fraud_rows"] / demo["total_rows"],
                         ],
                     }
                 ).assign(Share=lambda table: table["Share"].map(lambda value: f"{value:.2%}")),
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
             )
             st.caption(
-                f"Random Forest · 250 estimators · seed "
-                f"{synthetic['bundle']['random_seed']} · "
-                f"trained {synthetic['bundle']['trained_at_utc']}."
+                f"Random Forest · {len(demo['bundle']['model'].estimators_)} "
+                f"estimators · seed {demo['bundle']['random_seed']} · "
+                f"{'saved artifact' if demo['source'] == 'disk' else 'regenerated in this session'} "
+                f"· trained {demo['bundle']['trained_at_utc']}."
             )
 
         st.subheader("Feature importance")
-        importance = synthetic["importance"].head(13).sort_values("importance")
+        importance = demo["importance"].head(13).sort_values("importance")
         importance_figure = go.Figure(
             go.Bar(
                 x=importance["importance"],
@@ -1176,7 +1198,7 @@ with synthetic_tab:
             xaxis_title="Feature importance",
             yaxis_title="",
         )
-        st.plotly_chart(importance_figure, use_container_width=True)
+        st.plotly_chart(importance_figure, width="stretch")
 
         st.warning(
             "**Research/demo limitation:** These metrics describe performance "

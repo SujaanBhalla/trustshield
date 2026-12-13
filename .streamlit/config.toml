@@ -1,0 +1,13 @@
+# Shared Streamlit configuration for TrustShield.
+# Community Cloud reads this file from the repository root.
+
+[theme]
+base = "light"
+primaryColor = "#1c7ed6"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f4f6f8"
+textColor = "#1c1c1c"
+font = "sans serif"
+
+[browser]
+gatherUsageStats = false

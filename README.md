@@ -13,7 +13,41 @@ Two models are trained and evaluated on that split:
 
 A Streamlit dashboard (`dashboard/app.py`) turns the saved Random Forest, the
 real payment graph and the stored evaluation reports into an interactive
-fraud-intelligence interface.
+fraud-intelligence interface. It runs in two independent modes:
+
+| Mode | Needs | Where it runs |
+|---|---|---|
+| **Synthetic Demo** (default) | only the repository - the dataset and model are regenerated from `src/training` with seed 42 | anywhere, including Streamlit Community Cloud |
+| **Elliptic Research** | the licensed Elliptic CSVs and the Random Forest trained on them | a local checkout that has those artifacts |
+
+---
+
+## Deploy on Streamlit Community Cloud
+
+The repository is deployable as it stands - nothing has to be uploaded or
+generated first.
+
+1. Open <https://share.streamlit.io> and click **Create app**.
+2. When asked "Do you already have an app?", click **Yup, I have an app**.
+3. Repository `SujaanBhalla/trustshield`, branch `main`, main file path
+   `dashboard/app.py`.
+4. Optional: choose a subdomain, for example `trustshield`.
+5. Click **Deploy**. The build installs `requirements.txt` (no PyTorch, so the
+   first deploy takes about a minute).
+
+What happens on the platform:
+
+* The default **Synthetic Demo** generates the 10,000-row dataset and trains its
+  Random Forest in memory on the first page load (about two seconds), then keeps
+  it in `st.cache_resource` for the life of the container. Nothing is written to
+  disk and no Elliptic artifact is read.
+* **Elliptic Research** is not available there: the licensed dataset is not in
+  the repository, so the mode lists the files it is missing and how to run it
+  locally instead of failing.
+* `requirements.txt` is the deployed dependency set;
+  `requirements-elliptic.txt` adds PyTorch and PyTorch Geometric for local
+  research work only.
+* `.streamlit/config.toml` is read from the repository root.
 
 ---
 
@@ -23,7 +57,8 @@ fraud-intelligence interface.
 :: 1. environment
 python -m venv .venv
 .venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r requirements.txt          :: dashboard + synthetic demo
+pip install -r requirements-elliptic.txt :: optional: Elliptic Research mode
 
 :: 2. data - place the three Elliptic CSV files here:
 ::    data\raw\elliptic\raw\elliptic_txs_features.csv
@@ -62,12 +97,19 @@ python -m dashboard.loaders
 python -m tests.test_dashboard
 ```
 
-Dependency-free test runner (pytest is not installed in this environment). It
-checks the stored reports, the feature importances, the risk bands, the
-node/transaction-id alignment, that the cached scores match the saved model,
-that every displayed edge is a real dataset edge, that occlusion attribution is
-reproducible, and that the Streamlit app runs - including scoring a real
-transaction id and rejecting an invalid one.
+Dependency-free test runner (pytest is not installed in this environment), 14
+checks. It verifies the stored reports, the feature importances, the risk bands,
+the node/transaction-id alignment, that the cached scores match the saved model,
+that every displayed edge is a real dataset edge, and that occlusion attribution
+is reproducible. It also exercises the app end to end:
+
+* Synthetic Demo mode renders and shows the synthetic metrics,
+* the regenerated synthetic model reproduces the saved artifact and
+  `results/synthetic_model_results.txt` exactly,
+* the Synthetic Demo still renders on a checkout with **no** Elliptic files and
+  no saved synthetic artifacts - the deployment case,
+* Elliptic Research mode lists the missing licensed files instead of crashing,
+* scoring works for a real transaction id and rejects an invalid one.
 
 ---
 
@@ -77,9 +119,16 @@ transaction id and rejecting an invalid one.
 src/preprocessing/prepare_data.py   dataset summary (counts, masks, dtypes)
 src/training/baseline.py            Random Forest: train, evaluate, save
 src/graph/graphsage.py              GraphSAGE: train, evaluate, save
-dashboard/loaders.py                cached data access (no Streamlit import)
-dashboard/app.py                    Streamlit dashboard
-tests/test_dashboard.py             basic checks for the dashboard layer
+src/training/generate_synthetic_data.py  synthetic dataset generator (seed 42)
+src/training/train_synthetic_model.py    synthetic features, split, fit, evaluate
+src/training/validate_synthetic_data.py  synthetic dataset quality audit
+dashboard/loaders.py                cached Elliptic access (no Streamlit import)
+dashboard/synthetic.py              synthetic demo: saved artifacts or deterministic rebuild
+dashboard/app.py                    Streamlit dashboard (both modes)
+tests/test_dashboard.py             checks for the dashboard and deployment paths
+.streamlit/config.toml              theme + Cloud configuration
+requirements.txt                    deployed dependencies (no PyTorch)
+requirements-elliptic.txt           research extras (PyTorch, PyTorch Geometric)
 models/                             trained artifacts (gitignored)
 results/                            stored evaluation reports (committed)
 data/raw/elliptic/                  Elliptic CSVs (gitignored)
@@ -201,9 +250,10 @@ but it cannot give a human-readable business reason - and does not invent one.
   DataFrames use `st.cache_data`. No retraining happens on a Streamlit rerun.
 * The 690 MB feature CSV is read once, only for its first two columns, and
   cached as an `.npz`.
-* Missing artifacts degrade gracefully: without
-  `models/random_forest.joblib` the scoring panel explains how to create it
-  instead of failing.
+* Both modes degrade gracefully. The Synthetic Demo regenerates its dataset and
+  model when the gitignored artifacts are absent, and Elliptic Research lists
+  the missing licensed files - checked before anything is loaded - instead of
+  failing. The default mode never imports PyTorch or reads the Elliptic data.
 
 ---
 
@@ -233,3 +283,12 @@ but it cannot give a human-readable business reason - and does not invent one.
 Random Forest (`models/*.joblib`) and its importances CSV are gitignored too, so
 they are regenerated by `python -m src.training.baseline`. The stored evaluation
 reports in `results/` are committed because the dashboard reads them.
+
+Nothing restricted is in this repository. The Elliptic CSVs and every artifact
+derived from them stay local; the deployed app therefore runs the Synthetic Demo
+only. That demo is self-contained: when
+`data/processed/synthetic_bitcoin_transactions.csv` or
+`models/synthetic_random_forest.joblib` is missing, the dashboard regenerates
+them with `src.training.generate_synthetic_data.build_synthetic_dataset` and
+`src.training.train_synthetic_model.train_synthetic_model` - the same seed,
+split and hyperparameters - and keeps the result in memory.

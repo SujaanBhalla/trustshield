@@ -32,6 +32,15 @@ from sklearn.model_selection import train_test_split
 RANDOM_SEED = 42
 TEST_SIZE = 0.20
 
+# Random Forest configuration of the synthetic demo. Named here so the training
+# script and the dashboard regenerate exactly the same model.
+N_ESTIMATORS = 250
+MAX_DEPTH = 14
+MIN_SAMPLES_SPLIT = 6
+MIN_SAMPLES_LEAF = 3
+MAX_FEATURES = "sqrt"
+CLASS_WEIGHT = "balanced_subsample"
+
 BASE_NUMERIC_FEATURES = [
     "transaction_amount",
     "transaction_frequency",
@@ -63,7 +72,7 @@ def extract_row_level_features(df: pd.DataFrame) -> pd.DataFrame:
 
     parsed_time = pd.to_datetime(df["transaction_time"], utc=True)
     hour = parsed_time.dt.hour.astype(float)
-    day_of_week = parsed_time.dt.dayofweek.astype(float)
+    day_of_week = parsed_time.dt.day_of_week.astype(float)
 
     features["tx_hour_sin"] = np.sin(2.0 * np.pi * hour / 24.0)
     features["tx_hour_cos"] = np.cos(2.0 * np.pi * hour / 24.0)
@@ -71,6 +80,118 @@ def extract_row_level_features(df: pd.DataFrame) -> pd.DataFrame:
     features["is_off_peak_utc"] = ((hour >= 0) & (hour <= 5)).astype(int)
 
     return features
+
+
+def split_features(
+    df: pd.DataFrame,
+    random_seed: int = RANDOM_SEED,
+    test_size: float = TEST_SIZE,
+):
+    """Feature engineering plus the one stratified split used everywhere.
+
+    The dashboard re-splits with these exact settings, so a model loaded from
+    disk is always evaluated on the same held-out rows it was measured on.
+    """
+    X = extract_row_level_features(df)
+    y = df["fraud_label"].astype(int)
+
+    # Stratified split prior to model fitting to prevent data leakage
+    return train_test_split(
+        X,
+        y,
+        test_size=test_size,
+        stratify=y,
+        random_state=random_seed,
+    )
+
+
+def build_classifier(random_seed: int = RANDOM_SEED) -> RandomForestClassifier:
+    """The one Random Forest configuration used by the synthetic demo."""
+    return RandomForestClassifier(
+        n_estimators=N_ESTIMATORS,
+        max_depth=MAX_DEPTH,
+        min_samples_split=MIN_SAMPLES_SPLIT,
+        min_samples_leaf=MIN_SAMPLES_LEAF,
+        max_features=MAX_FEATURES,
+        class_weight=CLASS_WEIGHT,
+        random_state=random_seed,
+        n_jobs=-1,
+    )
+
+
+def evaluate_model(model, X_test, y_test) -> dict:
+    """Every synthetic-demo metric and plot input, computed from one fit."""
+    y_pred = model.predict(X_test)
+    y_proba = model.predict_proba(X_test)[:, 1]
+
+    return {
+        "metrics": {
+            "precision": float(precision_score(y_test, y_pred, zero_division=0)),
+            "recall": float(recall_score(y_test, y_pred, zero_division=0)),
+            "f1_score": float(f1_score(y_test, y_pred, zero_division=0)),
+            "average_precision_pr_auc": float(
+                average_precision_score(y_test, y_proba)
+            ),
+            "roc_auc": float(roc_auc_score(y_test, y_proba)),
+            "accuracy": float((y_pred == y_test).mean()),
+        },
+        "confusion_matrix": confusion_matrix(y_test, y_pred),
+        "classification_report": classification_report(
+            y_test,
+            y_pred,
+            target_names=["Legitimate (0)", "Fraudulent (1)"],
+            digits=4,
+        ),
+        "importance": pd.Series(
+            model.feature_importances_, index=X_test.columns
+        ).sort_values(ascending=False),
+    }
+
+
+def train_synthetic_model(
+    df: pd.DataFrame,
+    random_seed: int = RANDOM_SEED,
+    test_size: float = TEST_SIZE,
+) -> dict:
+    """Train and evaluate the synthetic model on the committed split.
+
+    Returns the artifact bundle plus the evaluation artifacts, so the bundle
+    saved to disk and the dashboard's in-memory demo come from this one code
+    path instead of two pipelines that could drift apart.
+    """
+    X_train, X_test, y_train, y_test = split_features(df, random_seed, test_size)
+
+    model = build_classifier(random_seed)
+    model.fit(X_train, y_train)
+
+    evaluation = evaluate_model(model, X_test, y_test)
+    metrics = evaluation["metrics"]
+
+    # Save model artifact bundle for inference integration
+    bundle = {
+        "model": model,
+        "feature_columns": list(X_train.columns),
+        "target_column": "fraud_label",
+        "random_seed": random_seed,
+        "trained_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "metrics": {
+            "precision": metrics["precision"],
+            "recall": metrics["recall"],
+            "f1_score": metrics["f1_score"],
+            "average_precision_pr_auc": metrics["average_precision_pr_auc"],
+            "roc_auc": metrics["roc_auc"],
+        },
+    }
+
+    return {
+        "bundle": bundle,
+        "metrics": metrics,
+        "confusion_matrix": evaluation["confusion_matrix"],
+        "classification_report": evaluation["classification_report"],
+        "importance": evaluation["importance"],
+        "train_rows": len(X_train),
+        "test_rows": len(X_test),
+    }
 
 
 def main() -> None:
@@ -89,64 +210,21 @@ def main() -> None:
     results_path.parent.mkdir(parents=True, exist_ok=True)
 
     df = pd.read_csv(data_path)
-    X = extract_row_level_features(df)
-    y = df["fraud_label"].astype(int)
+    trained = train_synthetic_model(df)
 
-    # Stratified split prior to model fitting to prevent data leakage
-    X_train, X_test, y_train, y_test = train_test_split(
-        X,
-        y,
-        test_size=TEST_SIZE,
-        stratify=y,
-        random_state=RANDOM_SEED,
-    )
+    bundle = trained["bundle"]
+    metrics = trained["metrics"]
+    cm = trained["confusion_matrix"]
+    cls_report = trained["classification_report"]
+    importances = trained["importance"]
 
-    clf = RandomForestClassifier(
-        n_estimators=250,
-        max_depth=14,
-        min_samples_split=6,
-        min_samples_leaf=3,
-        max_features="sqrt",
-        class_weight="balanced_subsample",
-        random_state=RANDOM_SEED,
-        n_jobs=-1,
-    )
-    clf.fit(X_train, y_train)
+    precision = metrics["precision"]
+    recall = metrics["recall"]
+    f1 = metrics["f1_score"]
+    avg_precision = metrics["average_precision_pr_auc"]
+    roc_auc = metrics["roc_auc"]
 
-    y_pred = clf.predict(X_test)
-    y_proba = clf.predict_proba(X_test)[:, 1]
-
-    precision = precision_score(y_test, y_pred, zero_division=0)
-    recall = recall_score(y_test, y_pred, zero_division=0)
-    f1 = f1_score(y_test, y_pred, zero_division=0)
-    avg_precision = average_precision_score(y_test, y_proba)
-    roc_auc = roc_auc_score(y_test, y_proba)
-    cm = confusion_matrix(y_test, y_pred)
-    cls_report = classification_report(
-        y_test,
-        y_pred,
-        target_names=["Legitimate (0)", "Fraudulent (1)"],
-        digits=4,
-    )
-
-    importances = pd.Series(clf.feature_importances_, index=X.columns).sort_values(ascending=False)
-
-    # Save model artifact bundle for inference integration
-    artifact_bundle = {
-        "model": clf,
-        "feature_columns": list(X.columns),
-        "target_column": "fraud_label",
-        "random_seed": RANDOM_SEED,
-        "trained_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "metrics": {
-            "precision": float(precision),
-            "recall": float(recall),
-            "f1_score": float(f1),
-            "average_precision_pr_auc": float(avg_precision),
-            "roc_auc": float(roc_auc),
-        },
-    }
-    joblib.dump(artifact_bundle, model_path)
+    joblib.dump(bundle, model_path)
 
     # Build human-readable evaluation report
     tn, fp, fn, tp = cm.ravel()
@@ -155,11 +233,11 @@ def main() -> None:
         "TrustShield — Digital Fraud Intelligence",
         "Synthetic Bitcoin Transaction Fraud Detection — Model Evaluation",
         "====================================================================",
-        f"Evaluation Timestamp (UTC) : {artifact_bundle['trained_at_utc']}",
+        f"Evaluation Timestamp (UTC) : {bundle['trained_at_utc']}",
         f"Dataset Source             : {data_path.name}",
         f"Total Samples              : {len(df):,}",
-        f"Train / Test Split         : {len(X_train):,} / {len(X_test):,} (Stratified, test_size={TEST_SIZE})",
-        f"Model                      : RandomForestClassifier (n_estimators=250, random_state={RANDOM_SEED})",
+        f"Train / Test Split         : {trained['train_rows']:,} / {trained['test_rows']:,} (Stratified, test_size={TEST_SIZE})",
+        f"Model                      : RandomForestClassifier (n_estimators={N_ESTIMATORS}, random_state={RANDOM_SEED})",
         "",
         "--- Core Fraud Class (1) Metrics ---",
         f"Precision                  : {precision:.4f}",

@@ -21,6 +21,7 @@ DASHBOARD_DIR = Path(__file__).resolve().parents[1] / "dashboard"
 sys.path.insert(0, str(DASHBOARD_DIR))
 
 import loaders  # noqa: E402 - needs the dashboard directory on sys.path
+import synthetic  # noqa: E402
 
 RESULTS: list[tuple[str, bool, str]] = []
 
@@ -188,6 +189,9 @@ def test_scoring_form():
 
     app = AppTest.from_file(str(DASHBOARD_DIR / "app.py"), default_timeout=900)
     app.run()
+    app.sidebar.radio[0].set_value("Elliptic Research").run()
+    if app.exception:
+        raise AssertionError(f"Elliptic mode raised: {app.exception[0].value}")
 
     app.text_input[0].set_value("230425980").run()
     if app.exception:
@@ -206,23 +210,156 @@ def test_scoring_form():
 
 @check("dashboard degrades gracefully when the model file is missing")
 def test_missing_model():
-    from pathlib import Path
-
+    import streamlit as st
     from streamlit.testing.v1 import AppTest
 
     original = loaders.MODEL_PATH
     loaders.MODEL_PATH = Path("models/this_model_does_not_exist.joblib")
     try:
+        st.cache_resource.clear()
         app = AppTest.from_file(str(DASHBOARD_DIR / "app.py"), default_timeout=900)
         app.run()
+        app.sidebar.radio[0].set_value("Elliptic Research").run()
     finally:
         loaders.MODEL_PATH = original
+        st.cache_resource.clear()
 
     if app.exception:
         raise AssertionError(f"app raised instead of reporting: {app.exception[0].value}")
-    messages = [e.value for e in app.error]
-    assert any("random_forest.joblib" in m for m in messages), messages
+    errors = [error.value for error in app.error]
+    assert any("not available" in message for message in errors), errors
+    listed = " ".join(block.value for block in app.markdown)
+    assert "random_forest.joblib" in listed, listed
     return "missing model reported in-app, no crash"
+
+
+# The paths that make up a licensed research checkout. Hidden by pointing every
+# one of them at a directory that does not exist.
+ELLIPTIC_PATHS = (
+    "ELLIPTIC_ROOT",
+    "FEATURES_CSV",
+    "CLASSES_CSV",
+    "EDGELIST_CSV",
+    "MODEL_PATH",
+    "META_PATH",
+    "SCORES_PATH",
+)
+SYNTHETIC_PATHS = ("MODEL_PATH", "DATA_PATH")
+
+
+def hide_artifacts():
+    """Pretend this checkout has no Elliptic and no saved synthetic artifacts."""
+    import streamlit as st
+
+    absent = Path("this_deployment_has_no_artifacts")
+    saved = {}
+    for module in (loaders, synthetic):
+        names = ELLIPTIC_PATHS if module is loaders else SYNTHETIC_PATHS
+        for name in names:
+            saved[(module.__name__, name)] = getattr(module, name)
+            setattr(module, name, absent / Path(getattr(module, name)).name)
+    st.cache_resource.clear()
+    st.cache_data.clear()
+    return saved
+
+
+def restore_artifacts(saved) -> None:
+    import streamlit as st
+
+    modules = {loaders.__name__: loaders, synthetic.__name__: synthetic}
+    for (module_name, name), value in saved.items():
+        setattr(modules[module_name], name, value)
+    st.cache_resource.clear()
+    st.cache_data.clear()
+
+
+@check("synthetic demo regenerates the committed synthetic evaluation")
+def test_synthetic_pipeline():
+    generated = synthetic.build_in_memory()
+    assert generated["source"] == "generated", generated["source"]
+    assert generated["total_rows"] == 10_000, generated["total_rows"]
+    assert generated["fraud_rows"] == 1_250, generated["fraud_rows"]
+    assert generated["test_rows"] == 2_000, generated["test_rows"]
+
+    # The values recorded by the training run in results/synthetic_model_results.txt.
+    expected = {
+        "precision": 0.9673,
+        "recall": 0.9480,
+        "f1_score": 0.9576,
+        "average_precision_pr_auc": 0.9917,
+        "roc_auc": 0.9987,
+        "accuracy": 0.9895,
+    }
+    metrics = generated["metrics"]
+    for key, value in expected.items():
+        assert abs(metrics[key] - value) < 1e-4, (key, metrics[key])
+    assert generated["confusion_matrix"].tolist() == [[1742, 8], [13, 237]]
+
+    if not all(synthetic.artifacts_present().values()):
+        return f"regenerated F1 {metrics['f1_score']:.4f} (no saved artifacts here)"
+
+    saved = synthetic.load_from_disk()
+    for key, value in metrics.items():
+        assert abs(saved["metrics"][key] - value) < 1e-12, (
+            key,
+            saved["metrics"][key],
+            value,
+        )
+    assert saved["confusion_matrix"].tolist() == generated["confusion_matrix"].tolist()
+    return (
+        f"regenerated F1 {metrics['f1_score']:.4f} is identical to the saved artifact "
+        "and results/synthetic_model_results.txt"
+    )
+
+
+@check("synthetic demo renders with every Elliptic artifact absent")
+def test_synthetic_without_elliptic():
+    from streamlit.testing.v1 import AppTest
+
+    saved = hide_artifacts()
+    try:
+        app = AppTest.from_file(str(DASHBOARD_DIR / "app.py"), default_timeout=900)
+        app.run()
+    finally:
+        restore_artifacts(saved)
+
+    if app.exception:
+        raise AssertionError(
+            f"app raised without any Elliptic artifact: {app.exception[0].value}"
+        )
+    values = {metric.label: metric.value for metric in app.metric}
+    for label in ("Precision", "Recall", "F1-score", "PR-AUC", "ROC-AUC", "Accuracy"):
+        assert label in values, list(values)
+    captions = " ".join(caption.value for caption in app.caption)
+    assert "regenerated in this session" in captions, captions
+    return f"cold start, no Elliptic files: F1 {values['F1-score']}, PR-AUC {values['PR-AUC']}"
+
+
+@check("elliptic mode explains missing research artifacts instead of crashing")
+def test_elliptic_graceful():
+    from streamlit.testing.v1 import AppTest
+
+    saved = hide_artifacts()
+    try:
+        app = AppTest.from_file(str(DASHBOARD_DIR / "app.py"), default_timeout=900)
+        app.run()
+        app.sidebar.radio[0].set_value("Elliptic Research").run()
+    finally:
+        restore_artifacts(saved)
+
+    if app.exception:
+        raise AssertionError(f"app raised instead of explaining: {app.exception[0].value}")
+    errors = [error.value for error in app.error]
+    assert any("Elliptic Research mode is not available" in m for m in errors), errors
+    listed = " ".join(block.value for block in app.markdown)
+    for name in (
+        "elliptic_txs_features.csv",
+        "elliptic_txs_classes.csv",
+        "elliptic_txs_edgelist.csv",
+        "random_forest.joblib",
+    ):
+        assert name in listed, listed
+    return "unavailable message lists all 4 missing artifacts, no crash"
 
 
 def main() -> int:
