@@ -1,29 +1,17 @@
-"""TrustShield - fraud intelligence dashboard.
+"""TrustShield - Synthetic Fraud Intelligence Platform (ByteBloom).
 
-Run with:  .venv\\Scripts\\python.exe -m streamlit run dashboard/app.py
+A standalone demonstration platform built on one synthetic transaction dataset
+and one Random Forest trained on it. There is no licensed data, no research
+mode and no live feed: every number on screen comes from
+``dashboard.analytics``, which scores the synthetic dataset with the model from
+``src.training``.
 
-Two independent modes:
+Run from the repository root:
 
-* **Synthetic Demo** (the default) - a synthetic transaction dataset and its own
-  Random Forest, rebuilt from ``src/training`` with the committed seed and split.
-  It needs no Elliptic artifact at all, which is what makes it deployable on
-  Streamlit Community Cloud. Its metrics are synthetic-only and say so.
-* **Elliptic Research** - the licensed Elliptic Bitcoin dataset. Its artifacts
-  are checked and loaded lazily, only when this mode is selected, so a
-  deployment without the licensed files explains itself instead of crashing.
+    streamlit run dashboard/app.py
 
-In research mode everything shown here comes from real artifacts on disk:
-
-* the Elliptic graph itself (203,769 transactions, 234,355 payment edges),
-* ``models/random_forest.joblib`` trained by ``src.training.baseline``,
-* ``results/baseline_results.txt`` and ``results/graphsage_results.txt``, the
-  evaluation reports those scripts wrote,
-* ``models/rf_feature_importance.csv`` written alongside the model.
-
-In research mode nothing is simulated: graph edges are real payment flows,
-scores come from the saved forest, and dataset labels are always labelled as
-ground truth, never as a model output. The GraphSAGE checkpoint is not loaded
-or retrained here.
+Navigation: Command Center, Transaction Investigation, Fraud Network,
+What-If Simulator, Live Alert Center, Model Intelligence.
 """
 
 from __future__ import annotations
@@ -37,1180 +25,1485 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-# ``streamlit run dashboard/app.py`` executes from the repository root, so put
-# this file's directory on sys.path before importing the dashboard modules.
 DASHBOARD_DIR = Path(__file__).resolve().parent
 if str(DASHBOARD_DIR) not in sys.path:
+    # ``streamlit run dashboard/app.py`` starts at the repository root, so the
+    # dashboard package has to be put on the path explicitly.
     sys.path.insert(0, str(DASHBOARD_DIR))
 
-import loaders  # noqa: E402 - needs the sys.path bootstrap above
-import synthetic  # noqa: E402
+import analytics  # noqa: E402
+import reports  # noqa: E402
+import theme  # noqa: E402
 
-# ---------------------------------------------------------------------------
-# Presentation constants
-# ---------------------------------------------------------------------------
-LABEL_COLOURS = {
-    loaders.LICIT: "#2f9e44",
-    loaders.ILLICIT: "#c92a2a",
-    loaders.UNKNOWN: "#868e96",
-}
-SPLIT_BOUNDARY = 35  # official split: time steps 1-34 train, 35-49 test
-METRIC_ROWS = (
-    ("precision", "Fraud precision"),
-    ("recall", "Fraud recall"),
-    ("f1", "Fraud F1"),
-    ("average_precision", "Average precision"),
-    ("accuracy", "Accuracy"),
+PAGES = (
+    "Command Center",
+    "Transaction Investigation",
+    "Fraud Network",
+    "What-If Simulator",
+    "Live Alert Center",
+    "Model Intelligence",
 )
+
+INITIAL_ALERTS = 12
+ALERT_BATCH = 10
 
 st.set_page_config(
-    page_title="TrustShield | Bitcoin Fraud Intelligence",
-    page_icon="🛡️",
+    page_title="TrustShield | ByteBloom",
+    page_icon="🛡",
     layout="wide",
+    initial_sidebar_state="expanded",
 )
+theme.inject_css()
 
 
 # ---------------------------------------------------------------------------
-# Cached access to the real artifacts (one load per server process)
+# Cached platform
 # ---------------------------------------------------------------------------
-@st.cache_resource(show_spinner="Loading Elliptic transaction graph...")
-def get_graph():
-    return loaders.load_graph()
+@st.cache_resource(show_spinner="Scoring the synthetic transaction dataset...")
+def get_platform() -> dict:
+    """Score every transaction once per server process.
 
-
-@st.cache_resource(show_spinner="Loading transaction metadata...")
-def get_metadata():
-    return loaders.load_metadata()
-
-
-@st.cache_resource(show_spinner="Loading Random Forest scores...")
-def get_scores():
-    return loaders.load_scores(get_graph())
-
-
-@st.cache_resource(show_spinner="Loading saved Random Forest model...")
-def get_model():
-    return loaders.load_model()
-
-
-@st.cache_resource(show_spinner="Indexing payment edges...")
-def get_adjacency():
-    return loaders.adjacency(get_graph())
-
-
-@st.cache_resource(show_spinner=False)
-def get_edge_arrays():
-    return loaders.edge_arrays(get_graph())
-
-
-@st.cache_resource(show_spinner="Preparing training reference...")
-def get_training_reference():
-    return loaders.training_reference(get_graph())
-
-
-@st.cache_data(show_spinner=False)
-def get_importances():
-    try:
-        return loaders.load_feature_importance()
-    except FileNotFoundError:
-        return pd.DataFrame(columns=["feature", "importance", "index", "kind"])
-
-
-@st.cache_data(show_spinner=False)
-def get_results():
-    return loaders.load_stored_results()
-
-
-@st.cache_resource(show_spinner="Preparing the synthetic demo model...")
-def get_synthetic_evaluation():
-    """Saved synthetic artifacts when present, deterministic rebuild otherwise.
-
-    ``dashboard.synthetic`` reuses ``src.training``'s own generator, feature
-    engineering, split and Random Forest configuration, so the model built in
-    memory is the same one the training script saves - and it needs no Elliptic
-    artifact at all. Caching keeps that work to once per server process instead
-    of once per rerun.
+    ``analytics.build_platform`` regenerates the synthetic dataset and retrains
+    the Random Forest only when the gitignored artifacts are absent, which is
+    the deployment case. Caching keeps that to a single run instead of once per
+    widget interaction.
     """
-    return synthetic.load_or_build()
+    return analytics.build_platform()
+
+
+try:
+    PLATFORM = get_platform()
+except (ImportError, OSError, ValueError, KeyError, RuntimeError) as exc:
+    st.markdown(
+        '<div class="ts-hero-title">TrustShield</div>'
+        '<div class="ts-hero-sub">The synthetic fraud model could not be '
+        "prepared.</div>",
+        unsafe_allow_html=True,
+    )
+    st.error(f"Startup failed: `{exc}`")
+    st.info(
+        "TrustShield needs `src/training/generate_synthetic_data.py` and "
+        "`src/training/train_synthetic_model.py` to be importable. It does not "
+        "need any dataset or model file to be present: the demo regenerates "
+        "both deterministically from the committed seed."
+    )
+    st.stop()
+
+FRAME = PLATFORM["frame"]
 
 
 # ---------------------------------------------------------------------------
-# Small helpers
+# Shared helpers
 # ---------------------------------------------------------------------------
-def label_counts(y):
-    return {label: int((y == label).sum()) for label in loaders.LABEL_NAMES}
+def risk_badge(category: str) -> str:
+    return theme.badge(category)
 
 
-def format_int(value):
-    return f"{int(value):,}"
+def transaction_row(position: int) -> pd.Series:
+    return FRAME.iloc[position]
 
 
-def split_name(node, train_mask, test_mask):
-    if train_mask[node]:
-        return "train (steps 1-34)"
-    if test_mask[node]:
-        return "test (steps 35-49)"
-    return "unlabelled period"
+def position_of(transaction_id: str) -> int | None:
+    return analytics.position_for(FRAME, transaction_id)
 
 
-def highlight_table(scores, y, time_steps, tx_ids, train_mask, test_mask, scope, limit):
-    """Top-scoring transactions, excluding nodes the model was trained on."""
-    eligible = ~train_mask
-    if scope == "Unlabelled only":
-        eligible = eligible & (y == loaders.UNKNOWN)
-    elif scope == "Labelled only":
-        eligible = eligible & (y != loaders.UNKNOWN)
-
-    candidate_index = np.flatnonzero(eligible)
-    if candidate_index.size == 0:
-        return pd.DataFrame()
-
-    order = candidate_index[np.argsort(-scores[candidate_index])][:limit]
+def formatted_transaction_table(table: pd.DataFrame) -> pd.DataFrame:
+    """Presentation copy of the transaction table."""
     return pd.DataFrame(
         {
-            "txId": tx_ids[order].astype("int64"),
-            "node": order.astype("int64"),
-            "time step": time_steps[order].astype("int16"),
-            "fraud score": np.round(scores[order].astype(float), 4),
-            "risk band": [loaders.risk_band(float(s))[0] for s in scores[order]],
-            "dataset label": [loaders.LABEL_NAMES[int(y[i])] for i in order],
-            "period": [split_name(int(i), train_mask, test_mask) for i in order],
+            "Transaction ID": table["transaction_id"],
+            "Timestamp": pd.to_datetime(table["transaction_time"], utc=True).dt.strftime(
+                "%Y-%m-%d %H:%M"
+            ),
+            "Amount (BTC)": table["transaction_amount"].round(4),
+            "Profile": table["transaction_profile"],
+            "Risk score": table["risk_score"].round(1),
+            "Classification": table["risk_category"].astype(str),
+            "Probability": table["fraud_probability"].round(4),
+            "Synthetic label": table["dataset_label"],
+            "Split": table["split"],
         }
     )
 
 
-def network_figure(order, edges, scores, y, time_steps, tx_ids, center, colour_mode):
-    graph = nx.Graph()
-    graph.add_nodes_from(order)
-    graph.add_edges_from(edges)
-    position = nx.spring_layout(graph, seed=42, k=1.4 / np.sqrt(max(len(order), 2)))
-
-    fig = go.Figure()
-
-    edge_x, edge_y = [], []
-    for a, b in edges:
-        edge_x += [position[a][0], position[b][0], None]
-        edge_y += [position[a][1], position[b][1], None]
-    fig.add_trace(
-        go.Scatter(
-            x=edge_x,
-            y=edge_y,
-            mode="lines",
-            line=dict(width=0.7, color="#ced4da"),
-            hoverinfo="skip",
-            showlegend=False,
-            name="payment edge",
-        )
+def synthetic_footnote() -> None:
+    st.caption(
+        "Synthetic demonstration · ByteBloom TrustShield · all transactions and "
+        "relationships are generated, and the model is trained on that generated "
+        "data. Nothing here describes real Bitcoin activity."
     )
 
-    if colour_mode == "Dataset label (ground truth)":
-        categories = [(label, loaders.LABEL_NAMES[label], LABEL_COLOURS[label])
-                      for label in (loaders.ILLICIT, loaders.LICIT, loaders.UNKNOWN)]
-        node_colour = {node: LABEL_COLOURS[int(y[node])] for node in order}
-        node_group = {node: loaders.LABEL_NAMES[int(y[node])] for node in order}
-    else:
-        categories = []
-        node_colour, node_group = {}, {}
-        for _, name, colour in loaders.RISK_BANDS:
-            categories.append((name, f"Score: {name}", colour))
-        for node in order:
-            band, colour = loaders.risk_band(float(scores[node]))
-            node_colour[node] = colour
-            node_group[node] = f"Score: {band}"
 
-    for _, name, colour in categories:
-        nodes = [node for node in order if node_group[node] == name]
-        if not nodes:
-            continue
-        fig.add_trace(
-            go.Scatter(
-                x=[position[n][0] for n in nodes],
-                y=[position[n][1] for n in nodes],
-                mode="markers",
-                name=name,
-                marker=dict(size=12, color=colour, line=dict(width=1, color="white")),
-                customdata=[
-                    [
-                        format_int(tx_ids[n]),
-                        loaders.LABEL_NAMES[int(y[n])],
-                        f"{float(scores[n]):.4f}",
-                        int(time_steps[n]),
-                    ]
-                    for n in nodes
-                ],
-                hovertemplate=(
-                    "txId %{customdata[0]}<br>"
-                    "dataset label: %{customdata[1]}<br>"
-                    "model fraud score: %{customdata[2]}<br>"
-                    "time step: %{customdata[3]}<extra></extra>"
-                ),
+def comparison_bar(original: float, simulated: float) -> go.Figure:
+    """Before/after score bars for the what-if simulator."""
+    figure = go.Figure()
+    for label, value, colour in (
+        ("Original", original, theme.BLUE),
+        ("Simulated", simulated, theme.TEAL),
+    ):
+        figure.add_trace(
+            go.Bar(
+                x=[label],
+                y=[value * 100.0],
+                marker_color=colour,
+                width=0.45,
+                text=[f"{value:.1%}"],
+                textposition="outside",
+                textfont=dict(color=theme.TEXT),
+                name=label,
+                hovertemplate=f"{label}: %{{y:.1f}} / 100<extra></extra>",
             )
         )
+    figure.update_layout(showlegend=False, bargap=0.55)
+    figure.update_yaxes(range=[0, 110], title="Risk score (0-100)")
+    return theme.styled(figure, height=300)
 
-    # Mark the focus transaction so the centre of the neighbourhood is obvious.
-    fig.add_trace(
-        go.Scatter(
-            x=[position[center][0]],
-            y=[position[center][1]],
-            mode="markers+text",
-            text=["focus"],
-            textposition="top center",
-            marker=dict(
-                size=20,
-                color=node_colour[center],
-                line=dict(width=3, color="#1c1c1c"),
-                symbol="diamond",
-            ),
-            name="focus transaction",
-            hoverinfo="skip",
-            showlegend=True,
+
+def attribution_figure(attribution: pd.DataFrame) -> go.Figure:
+    """Signed contribution bars: positive pushes towards fraud."""
+    table = attribution.iloc[::-1]
+    colours = [
+        theme.RISK_COLOURS["Critical"] if value > 0 else theme.RISK_COLOURS["Low"]
+        for value in table["contribution"]
+    ]
+    figure = go.Figure(
+        go.Bar(
+            x=table["contribution"] * 100.0,
+            y=table["feature"],
+            orientation="h",
+            marker_color=colours,
+            text=[f"{value * 100:+.1f} pts" for value in table["contribution"]],
+            textposition="outside",
+            textfont=dict(color=theme.TEXT),
+            customdata=table["value_text"],
+            hovertemplate="%{y}<br>value %{customdata}<br>contribution %{x:+.1f} pts<extra></extra>",
         )
     )
-
-    fig.update_layout(
-        template="plotly_white",
-        height=640,
-        margin=dict(l=10, r=10, t=30, b=10),
-        xaxis=dict(visible=False),
-        yaxis=dict(visible=False),
-        legend=dict(orientation="h", yanchor="bottom", y=1.0, x=0),
-        dragmode="pan",
-    )
-    return fig
+    figure.update_layout(showlegend=False)
+    figure.update_xaxes(title="Contribution to fraud probability (points)")
+    figure.update_yaxes(title="")
+    return theme.styled(figure, height=90 + 42 * max(len(table), 1), margin=dict(l=10, r=60, t=20, b=10))
 
 
 # ---------------------------------------------------------------------------
-# Dashboard mode selector
+# Sidebar
 # ---------------------------------------------------------------------------
 with st.sidebar:
-    st.header("Dashboard mode")
-    dashboard_mode = st.radio(
-        "Choose a mode",
-        ("Synthetic Demo", "Elliptic Research"),
-        index=0,
-        help="Synthetic Demo runs anywhere. Elliptic Research needs the licensed "
-        "dataset and its trained model on this machine.",
+    st.markdown(
+        '<div style="padding: 0.4rem 0 0.9rem 0;">'
+        '<div style="font-size: 0.72rem; letter-spacing: 0.22em; '
+        'text-transform: uppercase; color: #5f7595;">ByteBloom</div>'
+        '<div style="font-size: 1.45rem; font-weight: 700; letter-spacing: -0.02em; '
+        'color: #e8eefc; line-height: 1.15;">TrustShield</div>'
+        '<div style="font-size: 0.76rem; color: #8fa3c0;">Synthetic fraud '
+        "intelligence</div>"
+        "</div>",
+        unsafe_allow_html=True,
     )
 
-if dashboard_mode == "Synthetic Demo":
-    st.title("🛡️ TrustShield")
-    st.caption("Digital Fraud Intelligence · Synthetic Demo Mode")
-
-    st.info(
-        "This mode uses an independently generated synthetic transaction "
-        "dataset and its separately trained Random Forest model. "
-        "It does not load the Elliptic dataset or its restricted artifacts."
+    page = st.radio(
+        "Navigate",
+        PAGES,
+        label_visibility="collapsed",
+        key="navigation",
     )
 
-    elliptic_missing = loaders.elliptic_missing_files()
-    with st.sidebar:
-        st.header("Elliptic Research")
-        if elliptic_missing:
-            st.caption(
-                "Unavailable here: the licensed dataset and its derived "
-                f"artifacts are not in this checkout ({len(elliptic_missing)} "
-                "of 3 Elliptic data files missing). The Synthetic Demo above "
-                "is unaffected."
-            )
-        else:
-            st.caption("Available: the licensed Elliptic artifacts were found.")
-
-    try:
-        demo = get_synthetic_evaluation()
-    except (FileNotFoundError, KeyError, ValueError, ImportError) as exc:
-        st.error(f"Synthetic evaluation artifacts are unavailable: {exc}")
-        st.stop()
-
-    metrics = demo["metrics"]
-
-    metric_columns = st.columns(5)
-    metric_items = (
-        ("Precision", metrics["precision"]),
-        ("Recall", metrics["recall"]),
-        ("F1-score", metrics["f1_score"]),
-        ("PR-AUC", metrics["average_precision_pr_auc"]),
-        ("ROC-AUC", metrics["roc_auc"]),
+    st.markdown("---")
+    st.markdown(
+        '<div style="font-size: 0.72rem; color: #8fa3c0; line-height: 1.5;">'
+        "<strong style='color: #2dd4bf;'>Synthetic data</strong><br>"
+        f"{PLATFORM['total_rows']:,} generated transactions<br>"
+        f"{PLATFORM['fraud_rows']:,} fraudulent by construction<br>"
+        f"Random Forest · seed {PLATFORM['bundle']['random_seed']}<br>"
+        "Demonstration only</div>",
+        unsafe_allow_html=True,
     )
 
-    for column, (label, value) in zip(metric_columns, metric_items):
-        column.metric(label, f"{value:.2%}")
+    with st.expander("About the data"):
+        st.caption(
+            "The dataset is generated by `src/training/generate_synthetic_data.py` "
+            "with seed 42: ten behavioural archetypes with deliberate overlap, so "
+            "the classes are not trivially separable. The Random Forest is trained "
+            "by `src/training/train_synthetic_model.py` on an 80/20 stratified "
+            "split. Metrics shown here are measured on the held-out 20%."
+        )
 
-    accuracy_col, sample_col, model_col = st.columns(3)
-    accuracy_col.metric("Accuracy", f"{metrics['accuracy']:.2%}")
-    sample_col.metric(
-        "Synthetic transactions", format_int(demo["total_rows"])
+
+# ---------------------------------------------------------------------------
+# Command Center
+# ---------------------------------------------------------------------------
+def render_command_center() -> None:
+    kpis = PLATFORM["kpis"]
+    frame = FRAME
+
+    theme.page_header(
+        "Fraud Intelligence Command Center",
+        "Portfolio-level view of the synthetic transaction stream: what the model "
+        "flagged, how severe it is, and how the model itself performs.",
     )
-    model_col.metric("Held-out test rows", format_int(demo["test_rows"]))
 
-    left, right = st.columns(2)
+    columns = st.columns(4)
+    theme.kpi(
+        columns[0],
+        "Transactions analysed",
+        f"{kpis['total_transactions']:,}",
+        "Synthetic · 90-day window",
+        theme.BLUE,
+    )
+    theme.kpi(
+        columns[1],
+        "Suspicious detected",
+        f"{kpis['suspicious']:,}",
+        f"{kpis['suspicious_share']:.1%} scored at or above "
+        f"{analytics.DECISION_THRESHOLD:.2f}",
+        theme.RISK_COLOURS["High"],
+    )
+    theme.kpi(
+        columns[2],
+        "High-risk transactions",
+        f"{kpis['high_risk']:,}",
+        f"{kpis['critical']:,} of them critical",
+        theme.RISK_COLOURS["Critical"],
+    )
+    theme.kpi(
+        columns[3],
+        "Average risk score",
+        f"{kpis['average_risk_score']:.1f}",
+        "Mean of all 0-100 scores",
+        theme.TEAL,
+    )
+
+    columns = st.columns(4)
+    theme.kpi(
+        columns[0],
+        "Fraud detection rate",
+        f"{kpis['detection_rate']:.1%}",
+        "Recall on held-out rows",
+        theme.BLUE,
+    )
+    theme.kpi(
+        columns[1],
+        "Precision",
+        f"{kpis['precision']:.1%}",
+        "Held-out · fraud class",
+        theme.TEAL,
+    )
+    theme.kpi(columns[2], "F1-score", f"{kpis['f1']:.1%}", "Held-out · fraud class", theme.INDIGO)
+    theme.kpi(
+        columns[3],
+        "ROC-AUC",
+        f"{kpis['roc_auc']:.3f}",
+        f"PR-AUC {kpis['pr_auc']:.3f}",
+        theme.INDIGO,
+    )
+
+    theme.section("Risk distribution")
+    left, right = st.columns([1, 1.25])
 
     with left:
-        matrix = demo["confusion_matrix"]
-        fig = go.Figure(
-            go.Heatmap(
-                z=matrix,
-                x=["Predicted legitimate", "Predicted fraud"],
-                y=["Actually legitimate", "Actually fraud"],
-                colorscale="Blues",
-                text=[[format_int(v) for v in row] for row in matrix],
-                texttemplate="%{text}",
-                showscale=False,
+        counts = PLATFORM["risk_counts"]
+        figure = go.Figure(
+            go.Bar(
+                x=[str(category) for category in counts.index],
+                y=counts.to_numpy(),
+                marker_color=[theme.risk_colour(str(c)) for c in counts.index],
+                text=[f"{int(v):,}" for v in counts.to_numpy()],
+                textposition="outside",
+                textfont=dict(color=theme.TEXT),
+                hovertemplate="%{x}: %{y:,} transactions<extra></extra>",
             )
         )
-        fig.update_layout(
-            title="Synthetic test-set confusion matrix",
-            template="plotly_white",
-            height=320,
-            yaxis=dict(autorange="reversed"),
-        )
-        st.plotly_chart(fig, width="stretch")
+        figure.update_layout(showlegend=False, title="Transactions by risk band")
+        figure.update_yaxes(title="Transactions")
+        st.plotly_chart(theme.styled(figure, height=330), width="stretch")
 
     with right:
-        st.markdown("**Dataset composition**")
+        figure = go.Figure()
+        for category in analytics.RISK_CATEGORIES:
+            subset = frame.loc[frame["risk_category"].astype(str) == category, "risk_score"]
+            if not len(subset):
+                continue
+            figure.add_trace(
+                go.Histogram(
+                    x=subset,
+                    name=category,
+                    marker_color=theme.risk_colour(category),
+                    nbinsx=30,
+                    opacity=0.85,
+                    hovertemplate="%{x:.0f} · %{y} transactions<extra>"
+                    + category
+                    + "</extra>",
+                )
+            )
+        figure.update_layout(barmode="stack", title="Risk score distribution")
+        figure.update_xaxes(title="Risk score (0-100)")
+        figure.update_yaxes(title="Transactions")
+        st.plotly_chart(theme.styled(figure, height=330), width="stretch")
+
+    theme.section("Transaction volume over time")
+    timeline = PLATFORM["timeline"]
+    figure = go.Figure()
+    figure.add_trace(
+        go.Bar(
+            x=timeline["date"],
+            y=timeline["transactions"],
+            name="All transactions",
+            marker_color=theme.BLUE,
+            opacity=0.55,
+            hovertemplate="%{x|%d %b %Y}<br>%{y:,} transactions<extra></extra>",
+        )
+    )
+    figure.add_trace(
+        go.Scatter(
+            x=timeline["date"],
+            y=timeline["flagged"],
+            name="Flagged by the model",
+            mode="lines",
+            line=dict(color=theme.RISK_COLOURS["Critical"], width=2),
+            hovertemplate="%{x|%d %b %Y}<br>%{y:,} flagged<extra></extra>",
+        )
+    )
+    figure.update_layout(barmode="overlay", hovermode="x unified")
+    figure.update_yaxes(title="Transactions per day")
+    st.plotly_chart(theme.styled(figure, height=340), width="stretch")
+    st.caption(
+        "Daily counts come from the synthetic `transaction_time` column. The "
+        "flagged line is the model's output, not ground truth."
+    )
+
+    theme.section("Alert summary")
+    cursor = int(st.session_state.get("alert_cursor", INITIAL_ALERTS))
+    alerts = analytics.visible_alerts(PLATFORM["alert_pool"], cursor)
+    status_map = st.session_state.get("alert_status", {})
+    counts = analytics.alert_counts(alerts, status_map)
+
+    columns = st.columns(4)
+    theme.kpi(columns[0], "Alerts in feed", f"{counts['total']:,}", "Simulated replay", theme.BLUE)
+    theme.kpi(columns[1], "New", f"{counts['new']:,}", "Not yet reviewed", theme.TEAL)
+    theme.kpi(
+        columns[2],
+        "Under investigation",
+        f"{counts['under_investigation']:,}",
+        "Assigned to a reviewer",
+        theme.RISK_COLOURS["Medium"],
+    )
+    theme.kpi(columns[3], "Resolved", f"{counts['resolved']:,}", "Closed", theme.INDIGO)
+
+    if len(alerts):
+        latest = analytics.filter_alerts(alerts, None, None, status_map).head(5)
         st.dataframe(
             pd.DataFrame(
                 {
-                    "Class": ["Legitimate", "Fraudulent"],
-                    "Transactions": [
-                        demo["legit_rows"],
-                        demo["fraud_rows"],
+                    "Alert": latest["alert_id"],
+                    "Transaction": latest["transaction_id"],
+                    "Raised at": latest["alert_time"].dt.strftime("%Y-%m-%d %H:%M"),
+                    "Severity": latest["severity"],
+                    "Risk score": latest["risk_score"].round(1),
+                    "Status": latest["status"],
+                }
+            ),
+            hide_index=True,
+            width="stretch",
+        )
+    st.caption("Open **Live Alert Center** to review and action these alerts.")
+
+    synthetic_footnote()
+
+
+# Page dispatch happens at the end of the file, after every page is defined.
+
+
+# ---------------------------------------------------------------------------
+# Transaction Investigation Studio
+# ---------------------------------------------------------------------------
+def render_investigation() -> None:
+    theme.page_header(
+        "Transaction Investigation Studio",
+        "Search the synthetic portfolio, open a transaction and read why the model "
+        "scored it the way it did.",
+    )
+
+    controls = st.columns([1.3, 1.1, 0.8, 0.7])
+    query = controls[0].text_input(
+        "Search transaction ID",
+        placeholder="e.g. BTC_SYN_000018",
+        key="investigation_query",
+    )
+    categories = controls[1].multiselect(
+        "Risk classification",
+        list(analytics.RISK_CATEGORIES),
+        default=[],
+        key="investigation_categories",
+    )
+    flagged_only = controls[2].toggle(
+        "Suspicious only", value=False, key="investigation_flagged"
+    )
+    row_limit = controls[3].selectbox(
+        "Rows", (50, 100, 200, 500), index=1, key="investigation_limit"
+    )
+
+    # A new search resets any previous row selection, so the search box always
+    # wins over a stale click.
+    if st.session_state.get("investigation_last_query") != query:
+        st.session_state["investigation_last_query"] = query
+        st.session_state.pop("investigation_table", None)
+
+    table = analytics.search_transactions(
+        FRAME,
+        query=query,
+        categories=categories,
+        flagged_only=flagged_only,
+        limit=int(row_limit),
+    )
+
+    st.caption(
+        f"{len(table):,} matching transactions, highest risk first. "
+        "Select a row to open it."
+    )
+
+    event = st.dataframe(
+        formatted_transaction_table(table),
+        hide_index=True,
+        width="stretch",
+        height=280,
+        on_select="rerun",
+        selection_mode="single-row",
+        key="investigation_table",
+    )
+    selection = getattr(event, "selection", None)
+    selected_rows = list(selection.rows) if selection is not None else []
+
+    direct_match = position_of(query) if query.strip() else None
+    if selected_rows and selected_rows[0] < len(table):
+        position = position_of(table.iloc[selected_rows[0]]["transaction_id"])
+    elif direct_match is not None:
+        position = direct_match
+    else:
+        position = int(FRAME["fraud_probability"].idxmax())
+
+    if position is None:
+        st.info("That transaction id is not in the synthetic dataset.")
+        synthetic_footnote()
+        return
+
+    record = FRAME.iloc[position]
+    explanation = analytics.explain_transaction(PLATFORM, position, top_k=6)
+
+    theme.section("Investigation summary")
+    st.markdown(
+        f'<div class="ts-panel">'
+        f'<div style="display: flex; align-items: center; gap: 0.6rem; '
+        f'margin-bottom: 0.45rem;">'
+        f'<span style="font-size: 1.05rem; font-weight: 700; color: {theme.TEXT};">'
+        f"{record['transaction_id']}</span>{risk_badge(explanation['category'])}"
+        f"</div>"
+        f'<div style="color: {theme.TEXT_MUTED}; font-size: 0.92rem; '
+        f'line-height: 1.55;">{explanation["narrative"]}</div>'
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+    columns = st.columns(5)
+    theme.kpi(
+        columns[0],
+        "Amount",
+        f"{record['transaction_amount']:,.4f} BTC",
+        str(record["transaction_profile"]),
+        theme.BLUE,
+    )
+    theme.kpi(
+        columns[1],
+        "Timestamp",
+        analytics.format_timestamp(record["transaction_time"]).replace(" UTC", ""),
+        "UTC · synthetic clock",
+        theme.BLUE,
+    )
+    theme.kpi(
+        columns[2],
+        "Transaction profile",
+        str(record["transaction_profile"]),
+        "Derived from amount, fan-out and frequency",
+        theme.INDIGO,
+    )
+    theme.kpi(
+        columns[3],
+        "Risk score",
+        f"{explanation['risk_score']:.1f}",
+        f"Classification {explanation['category']}",
+        theme.risk_colour(explanation["category"]),
+    )
+    theme.kpi(
+        columns[4],
+        "Fraud probability",
+        f"{explanation['probability']:.1%}",
+        f"Model output · threshold {analytics.DECISION_THRESHOLD:.2f}",
+        theme.risk_colour(explanation["category"]),
+    )
+
+    st.caption(
+        f"Evaluation split: {record['split']} · synthetic ground-truth label: "
+        f"{record['dataset_label']}. "
+        + (
+            "This row was part of the model's training set, so its score is an "
+            "in-sample fit rather than an out-of-sample prediction."
+            if record["split"] == "train"
+            else "This row was held out of training, so its score is an "
+            "out-of-sample prediction."
+        )
+    )
+
+    theme.section("Why was this flagged?")
+    left, right = st.columns([1.45, 1])
+
+    with left:
+        st.plotly_chart(
+            attribution_figure(explanation["attribution"]), width="stretch"
+        )
+        st.caption(
+            "Each feature group is set to its training-split median in turn and "
+            "the transaction is re-scored. The bar is the drop in fraud "
+            "probability caused by neutralising that group: positive means it "
+            "pushed the transaction towards fraud, negative means it pulled the "
+            "score down. This is a measurement of the fitted model, not SHAP and "
+            "not a causal explanation."
+        )
+
+    with right:
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Feature": explanation["attribution"]["feature"],
+                    "Value": explanation["attribution"]["value_text"],
+                    "Contribution": [
+                        f"{value * 100:+.1f} pts"
+                        for value in explanation["attribution"]["contribution"]
                     ],
-                    "Share": [
-                        demo["legit_rows"] / demo["total_rows"],
-                        demo["fraud_rows"] / demo["total_rows"],
+                    "Percentile": [
+                        f"{value:.0%}" for value in explanation["attribution"]["percentile"]
                     ],
                 }
-            ).assign(
-                Share=lambda table: table["Share"].map(
-                    lambda value: f"{value:.2%}"
-                )
+            ),
+            hide_index=True,
+            width="stretch",
+        )
+        st.caption(
+            "**Model probability** is the single fraud score the classifier "
+            "returned for this row. **Feature contribution** is how much one "
+            "group of inputs moved that score. **Global importance** (below) is a "
+            "property of the whole model and says nothing about this transaction."
+        )
+        importance = PLATFORM["importance"].head(5)
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Global feature importance": [
+                        analytics.FEATURE_LABELS.get(name, name)
+                        for name in importance.index
+                    ],
+                    "Weight": importance.round(4).to_numpy(),
+                }
             ),
             hide_index=True,
             width="stretch",
         )
 
-        st.caption(
-            f"Random Forest · {len(demo['bundle']['model'].estimators_)} "
-            f"estimators · seed {demo['bundle']['random_seed']} · "
-            f"{'saved artifact' if demo['source'] == 'disk' else 'regenerated in this session'} "
-            f"· trained {demo['bundle']['trained_at_utc']}."
-        )
+    theme.section("Case report")
+    report = reports.build_case_report(PLATFORM, position)
 
-    st.subheader("Feature importance")
-    importance = demo["importance"].head(13).sort_values("importance")
-
-    importance_figure = go.Figure(
-        go.Bar(
-            x=importance["importance"],
-            y=importance["feature"],
-            orientation="h",
-            marker_color="#4c78a8",
-            text=importance["importance"].map(lambda value: f"{value:.3f}"),
-            textposition="outside",
-        )
+    columns = st.columns([1, 1, 1.4])
+    columns[0].download_button(
+        "Download CSV",
+        data=reports.to_csv(report),
+        file_name=reports.report_filename(report, "csv"),
+        mime="text/csv",
+        width="stretch",
     )
-    importance_figure.update_layout(
-        template="plotly_white",
-        height=480,
-        margin=dict(l=10, r=55, t=25, b=10),
-        xaxis_title="Feature importance",
-        yaxis_title="",
+    columns[1].download_button(
+        "Download Markdown",
+        data=reports.to_markdown(report).encode("utf-8"),
+        file_name=reports.report_filename(report, "md"),
+        mime="text/markdown",
+        width="stretch",
     )
-    st.plotly_chart(importance_figure, width="stretch")
-
-    st.warning(
-        "**Research/demo limitation:** These metrics describe performance "
-        "on an artificially generated dataset with patterns designed into "
-        "its class distributions. They do not establish real-world Bitcoin "
-        "fraud detection accuracy or generalisation to live transactions."
+    columns[2].caption(
+        f"Report {report['report_id']} · generated "
+        f"{report['generated_at']} · {len(report['steps'])} recommended steps."
     )
 
-    st.caption("TrustShield · Synthetic Demo · Not a live fraud detection system.")
+    with st.expander("Preview the case report"):
+        st.markdown(reports.to_markdown(report))
 
-    st.stop()
+    st.warning(reports.DISCLAIMER)
+    synthetic_footnote()
 
 
 # ---------------------------------------------------------------------------
-# Elliptic Research: check the licensed artifacts before loading anything
+# Fraud Network Explorer
 # ---------------------------------------------------------------------------
-missing_elliptic = loaders.elliptic_missing_artifacts()
-if missing_elliptic:
-    st.title("🛡️ TrustShield")
-    st.caption("Digital Fraud Intelligence · Elliptic Research Mode")
-    st.error(
-        "**Elliptic Research mode is not available in this deployment.** "
-        "It needs the licensed Elliptic Bitcoin dataset and the Random Forest "
-        "trained on it. Neither is published with this repository: the dataset "
-        "is distributed under its own licence, and the model and cache files "
-        "are generated locally from it."
-    )
-    st.markdown("**Missing artifacts**")
-    for item in missing_elliptic:
-        st.markdown(f"- `{item}`")
-    st.info(
-        "To enable this mode, run TrustShield from a checkout that has the "
-        "licensed files:\n\n"
-        "```bat\n"
-        "pip install -r requirements-elliptic.txt\n"
-        "python -m src.training.baseline\n"
-        "python -m streamlit run dashboard/app.py\n"
-        "```\n\n"
-        "Place `elliptic_txs_features.csv`, `elliptic_txs_classes.csv` and "
-        "`elliptic_txs_edgelist.csv` in `data/raw/elliptic/raw/` first."
-    )
-    st.markdown(
-        "The **Synthetic Demo** mode in the sidebar is fully functional here "
-        "and needs none of these files."
-    )
-    st.stop()
+def resolve_clicked_node(event, nodes_in_view: list[str]) -> str | None:
+    """Read a clicked node out of a Plotly selection event.
+
+    Streamlit returns the selected points with ``customdata`` when it is
+    available; the point index into the node trace is used as a fallback so a
+    click still resolves if the payload changes shape.
+    """
+    selection = getattr(event, "selection", None)
+    points = getattr(selection, "points", None) or []
+    view = set(nodes_in_view)
+
+    for point in points:
+        custom = point.get("customdata") if hasattr(point, "get") else None
+        if isinstance(custom, (list, tuple)) and custom:
+            custom = custom[0]
+        if custom is not None and str(custom) in view:
+            return str(custom)
+
+    for point in points:
+        index = point.get("point_index") if hasattr(point, "get") else None
+        curve = point.get("curve_number") if hasattr(point, "get") else None
+        if curve == 1 and isinstance(index, int) and 0 <= index < len(nodes_in_view):
+            return nodes_in_view[index]
+    return None
 
 
-# ---------------------------------------------------------------------------
-# Header
-# ---------------------------------------------------------------------------
-try:
-    data = get_graph()
-    y = loaders.labels(data)
-    train_mask = data.train_mask.cpu().numpy()
-    test_mask = data.test_mask.cpu().numpy()
-    tx_ids, time_steps, txid_lookup = get_metadata()
-    scores = get_scores()
-except (ImportError, OSError, RuntimeError) as exc:
-    st.error(
-        "The Elliptic artifacts could not be loaded, so this mode is disabled:"
-        f"\n\n`{exc}`\n\nUse **Synthetic Demo** in the sidebar - it needs no "
-        "licensed data."
-    )
-    st.stop()
-counts = label_counts(y)
-
-st.title("🛡️ TrustShield")
-st.caption(
-    "Bitcoin anti-money-laundering intelligence on the Elliptic dataset - "
-    "203,769 transactions, 234,355 payment flows, Random Forest scoring."
-)
-
-headline = st.columns(4)
-headline[0].metric("Transactions", format_int(data.num_nodes))
-headline[1].metric("Payment flows", format_int(data.num_edges))
-headline[2].metric(
-    "Illicit (dataset label)",
-    format_int(counts[loaders.ILLICIT]),
-    f"{counts[loaders.ILLICIT] / data.num_nodes:.1%} of transactions",
-    delta_color="inverse",
-)
-headline[3].metric(
-    "Unlabelled",
-    format_int(counts[loaders.UNKNOWN]),
-    f"{counts[loaders.UNKNOWN] / data.num_nodes:.1%} of transactions",
-)
-
-with st.sidebar:
-    st.header("Data & model status")
-    st.write(
-        f"**Graph** · {format_int(data.num_nodes)} nodes · "
-        f"{format_int(data.num_edges)} edges · {data.num_node_features} features"
-    )
-    st.write(
-        f"**Official split** · train steps 1-34 "
-        f"({format_int(train_mask.sum())} labelled) · test steps 35-49 "
-        f"({format_int(test_mask.sum())} labelled)"
-    )
-    model_ready = loaders.MODEL_PATH.exists()
-    st.write(
-        f"**Random Forest** · {'`models/random_forest.joblib`' if model_ready else 'model file missing'}"
-    )
-    st.write(
-        f"**Score cache** · {'ready' if loaders.SCORES_PATH.exists() else 'built on demand'}"
-    )
-    st.divider()
-    st.caption(
-        "Scores are the saved Random Forest's probability of illicit. "
-        "Dataset labels are ground truth from Elliptic and are never used to "
-        "train the dashboard or to tune anything on the test period."
-    )
-    st.divider()
-    st.caption(
-        "Features are anonymised by the dataset publishers (f1-f165), so an "
-        "alert can be explained by *which* feature drove it and how unusual "
-        "its value is - not by a human-readable business reason."
+def network_figure(subgraph, focus: str) -> go.Figure:
+    """Spring-layout drawing of one neighbourhood, coloured by risk band."""
+    positions = nx.spring_layout(
+        subgraph, seed=analytics.NETWORK_SEED, k=1.1, iterations=90
     )
 
+    edge_x: list[float | None] = []
+    edge_y: list[float | None] = []
+    for source, target in subgraph.edges():
+        edge_x.extend([positions[source][0], positions[target][0], None])
+        edge_y.extend([positions[source][1], positions[target][1], None])
 
-def confusion_figure(metrics, title):
-    matrix = np.array(
-        [
-            [metrics["true_negatives"], metrics["false_positives"]],
-            [metrics["false_negatives"], metrics["true_positives"]],
-        ]
-    )
-    fig = go.Figure(
-        go.Heatmap(
-            z=matrix,
-            x=["predicted licit", "predicted illicit"],
-            y=["actually licit", "actually illicit"],
-            colorscale="Blues",
-            text=[[format_int(v) for v in row] for row in matrix],
-            texttemplate="%{text}",
-            showscale=False,
-            hovertemplate="%{y} / %{x}: %{z}<extra></extra>",
+    figure = go.Figure()
+    figure.add_trace(
+        go.Scatter(
+            x=edge_x,
+            y=edge_y,
+            mode="lines",
+            line=dict(color=theme.BORDER, width=1.2),
+            hoverinfo="skip",
+            showlegend=False,
         )
     )
-    fig.update_layout(
-        template="plotly_white",
-        title=title,
-        height=280,
-        margin=dict(l=10, r=10, t=50, b=10),
-        yaxis=dict(autorange="reversed"),
-    )
-    return fig
 
-
-def score_distribution_figure(scores, y):
-    fig = go.Figure()
-    for label in (loaders.LICIT, loaders.ILLICIT, loaders.UNKNOWN):
-        mask = y == label
-        fig.add_trace(
-            go.Histogram(
-                x=scores[mask],
-                name=loaders.LABEL_NAMES[label],
-                marker_color=LABEL_COLOURS[label],
-                opacity=0.75,
-                nbinsx=50,
-                histnorm="probability",
-            )
-        )
-    fig.update_layout(
-        template="plotly_white",
-        barmode="overlay",
-        height=360,
-        margin=dict(l=10, r=10, t=30, b=10),
-        xaxis_title="Random Forest fraud score",
-        yaxis_title="share of transactions",
-        legend=dict(orientation="h", yanchor="bottom", y=1.0, x=0),
-    )
-    return fig
-
-
-tabs = st.tabs(
-    [
-        "Overview",
-        "Model performance",
-        "Risk scoring",
-        "Suspicious transactions",
-        "Network",
-        "Synthetic model evaluation",
+    nodes = list(subgraph.nodes())
+    attributes = subgraph.nodes
+    colours = [theme.risk_colour(attributes[node]["risk_category"]) for node in nodes]
+    sizes = [
+        10 + 22 * (float(attributes[node]["risk_score"]) / 100.0) for node in nodes
     ]
-)
-(
-    overview_tab,
-    performance_tab,
-    scoring_tab,
-    suspicious_tab,
-    network_tab,
-    synthetic_tab,
-) = tabs
+    labels = [
+        f"{node}<br>{attributes[node]['risk_category']} · "
+        f"risk {attributes[node]['risk_score']:.1f}<br>"
+        f"{attributes[node]['amount']:.4f} BTC"
+        for node in nodes
+    ]
+    outlines = [
+        theme.TEAL if node == focus else theme.BACKGROUND for node in nodes
+    ]
 
+    figure.add_trace(
+        go.Scatter(
+            x=[positions[node][0] for node in nodes],
+            y=[positions[node][1] for node in nodes],
+            mode="markers",
+            marker=dict(
+                size=sizes,
+                color=colours,
+                line=dict(width=[2.5 if node == focus else 1 for node in nodes], color=outlines),
+            ),
+            customdata=nodes,
+            text=labels,
+            hovertemplate="%{text}<extra></extra>",
+            showlegend=False,
+        )
+    )
 
-# ---------------------------------------------------------------------------
-# Overview
-# ---------------------------------------------------------------------------
-with overview_tab:
-    st.subheader("Dataset overview")
-    left, right = st.columns([3, 2])
-
-    with left:
-        names = [loaders.LABEL_NAMES[label] for label in (loaders.LICIT, loaders.ILLICIT, loaders.UNKNOWN)]
-        values = [counts[label] for label in (loaders.LICIT, loaders.ILLICIT, loaders.UNKNOWN)]
-        colours = [LABEL_COLOURS[label] for label in (loaders.LICIT, loaders.ILLICIT, loaders.UNKNOWN)]
-        fig = go.Figure(
-            go.Bar(
-                x=values,
-                y=names,
-                orientation="h",
-                marker_color=colours,
-                text=[f"{v:,} ({v / data.num_nodes:.1%})" for v in values],
-                textposition="outside",
+    for category in analytics.RISK_CATEGORIES:
+        figure.add_trace(
+            go.Scatter(
+                x=[None],
+                y=[None],
+                mode="markers",
+                marker=dict(size=10, color=theme.risk_colour(category)),
+                name=category,
+                hoverinfo="skip",
             )
         )
-        fig.update_layout(
-            template="plotly_white",
-            height=280,
-            margin=dict(l=10, r=60, t=30, b=10),
-            title="Licit / illicit / unknown distribution (dataset labels)",
-            xaxis_title="transactions",
-        )
-        st.plotly_chart(fig)
 
-    with right:
-        st.markdown("**Official time-based split**")
+    figure.update_xaxes(visible=False)
+    figure.update_yaxes(visible=False)
+    return theme.styled(figure, height=520, margin=dict(l=0, r=0, t=30, b=0))
+
+
+def render_network() -> None:
+    summary = analytics.network_summary(PLATFORM["network"])
+
+    theme.page_header(
+        "Fraud Network Explorer",
+        "How the flagged transactions cluster together. The graph structure is "
+        "generated for the demonstration; the risk values on each node come from "
+        "the model.",
+    )
+
+    columns = st.columns(4)
+    theme.kpi(columns[0], "Transactions (nodes)", f"{summary['nodes']:,}", "Synthetic graph", theme.BLUE)
+    theme.kpi(columns[1], "Relationships (edges)", f"{summary['edges']:,}", "Generated links", theme.TEAL)
+    theme.kpi(columns[2], "Clusters", f"{summary['cohorts']:,}", "Generated cohorts", theme.INDIGO)
+    theme.kpi(
+        columns[3],
+        "Flagged nodes",
+        f"{summary['flagged_nodes']:,}",
+        f"{summary['critical_nodes']:,} critical",
+        theme.RISK_COLOURS["Critical"],
+    )
+
+    default_focus = st.session_state.get("network_focus") or analytics.node_focus_default(PLATFORM)
+    candidates = (
+        FRAME.loc[FRAME["flagged"]]
+        .nlargest(200, "fraud_probability")["transaction_id"]
+        .tolist()
+    )
+    options = [default_focus] + [c for c in candidates if c != default_focus]
+
+    controls = st.columns([1.4, 1, 1])
+    # No explicit key: the widget identity depends on ``options``, so a click
+    # that changes the focus also resets the selector to the new transaction.
+    chosen = controls[0].selectbox(
+        "Focus transaction",
+        options,
+        index=0,
+        help="The 200 highest-scoring transactions, or the node you clicked.",
+    )
+    depth = controls[1].slider("Neighbourhood depth", 1, 3, 2)
+    max_nodes = controls[2].slider("Maximum nodes", 15, 120, 60, step=5)
+
+    if chosen != default_focus:
+        st.session_state["network_focus"] = chosen
+        st.rerun()
+
+    focus = chosen
+    subgraph = analytics.neighbourhood(
+        PLATFORM["network"], focus, depth=depth, max_nodes=int(max_nodes)
+    )
+
+    st.caption(
+        f"{subgraph.number_of_nodes()} transactions and "
+        f"{subgraph.number_of_edges()} generated relationships around "
+        f"`{focus}`. Click a node to inspect it."
+    )
+
+    event = st.plotly_chart(
+        network_figure(subgraph, focus),
+        width="stretch",
+        on_select="rerun",
+        selection_mode="points",
+        key="network_chart",
+    )
+
+    clicked = resolve_clicked_node(event, list(subgraph.nodes()))
+    if clicked and clicked != focus:
+        st.session_state["network_focus"] = clicked
+        st.rerun()
+
+    graph = PLATFORM["network"]
+    attributes = graph.nodes[focus]
+    position = position_of(focus)
+    record = FRAME.iloc[position] if position is not None else None
+
+    theme.section("Selected transaction")
+    columns = st.columns(5)
+    theme.kpi(columns[0], "Transaction", focus, f"Cluster CL-{int(attributes['cohort']):03d}", theme.BLUE)
+    theme.kpi(
+        columns[1],
+        "Risk score",
+        f"{attributes['risk_score']:.1f}",
+        f"Classification {attributes['risk_category']}",
+        theme.risk_colour(attributes["risk_category"]),
+    )
+    theme.kpi(
+        columns[2],
+        "Fraud probability",
+        f"{record['fraud_probability']:.1%}" if record is not None else "n/a",
+        f"Threshold {analytics.DECISION_THRESHOLD:.2f}",
+        theme.risk_colour(attributes["risk_category"]),
+    )
+    theme.kpi(
+        columns[3],
+        "Connections",
+        f"{graph.degree(focus):,}",
+        "Generated relationships",
+        theme.TEAL,
+    )
+    theme.kpi(
+        columns[4],
+        "Amount",
+        f"{attributes['amount']:,.4f} BTC",
+        analytics.format_timestamp(attributes["timestamp"]),
+        theme.INDIGO,
+    )
+
+    theme.section("Suspicious clusters")
+    clusters = analytics.suspicious_clusters(graph)
+    if len(clusters):
         st.dataframe(
             pd.DataFrame(
                 {
-                    "period": ["train (time steps 1-34)", "test (time steps 35-49)"],
-                    "labelled transactions": [
-                        format_int(train_mask.sum()),
-                        format_int(test_mask.sum()),
-                    ],
-                    "illicit": [
-                        format_int(int((train_mask & (y == loaders.ILLICIT)).sum())),
-                        format_int(int((test_mask & (y == loaders.ILLICIT)).sum())),
-                    ],
-                    "licit": [
-                        format_int(int((train_mask & (y == loaders.LICIT)).sum())),
-                        format_int(int((test_mask & (y == loaders.LICIT)).sum())),
+                    "Cluster": clusters["cluster"],
+                    "Transactions": clusters["transactions"],
+                    "Flagged": clusters["flagged"],
+                    "Flagged share": [f"{value:.0%}" for value in clusters["flagged_share"]],
+                    "Mean risk score": clusters["mean_risk_score"].round(1),
+                    "Peak risk score": clusters["peak_risk_score"].round(1),
+                }
+            ),
+            hide_index=True,
+            width="stretch",
+        )
+        st.caption(
+            "A cluster is one generated cohort; the ranking counts the model's "
+            "own flags inside it. It is a view of the synthetic graph, not "
+            "evidence of organised activity."
+        )
+    else:
+        st.info("No cohort currently holds enough flagged transactions to rank.")
+
+    with st.expander("How this network is generated"):
+        st.markdown(
+            "The relationship graph is **synthetic**. It is built from the "
+            "synthetic transaction table by `analytics.build_network` with these "
+            "steps:\n\n"
+            f"1. Every transaction is assigned to one of **{analytics.NETWORK_COHORTS}** "
+            f"cohorts by a seeded RNG (seed **{analytics.NETWORK_SEED}**).\n"
+            "2. Inside a cohort, transactions are chained in timestamp order, so "
+            "each one links to the next.\n"
+            f"3. Each transaction also gets **{analytics.NETWORK_FANOUT}** extra "
+            "links to later members of the same cohort, which produces fan-out "
+            "shapes.\n\n"
+            "No edge represents a real blockchain relationship. The node risk "
+            "score and classification are the model's output for that synthetic "
+            "transaction."
+        )
+
+    synthetic_footnote()
+
+
+# ---------------------------------------------------------------------------
+# What-If Simulator
+# ---------------------------------------------------------------------------
+# (field, label, kind, step, format) - bounds are taken from the dataset so a
+# simulated row can never leave the range the model was trained on.
+SIMULATOR_FIELDS = (
+    ("transaction_amount", "Transaction amount (BTC)", "number", 0.01, None),
+    ("average_transaction_amount", "Average amount (BTC)", "number", 0.01, None),
+    ("transaction_frequency", "Transactions in window", "slider", 1, "%d"),
+    ("unique_counterparty_count", "Unique counterparties", "slider", 1, "%d"),
+    ("network_degree", "Network degree", "slider", 1, "%d"),
+    ("transaction_velocity", "Velocity", "slider", 0.1, "%.2f"),
+    ("sender_risk_score", "Sender risk score", "slider", 0.01, "%.2f"),
+    ("receiver_risk_score", "Receiver risk score", "slider", 0.01, "%.2f"),
+    ("suspicious_pattern_score", "Heuristic pattern score", "slider", 0.01, "%.2f"),
+)
+
+
+def simulator_default_position() -> int:
+    """The flagged transaction closest to the decision boundary.
+
+    Scores there are the ones a user can actually move across a category
+    boundary, which makes the simulator informative rather than stuck at 100%.
+    """
+    flagged = FRAME[FRAME["flagged"]]
+    if not len(flagged):
+        return int(FRAME["fraud_probability"].idxmax())
+    distance = (flagged["fraud_probability"] - analytics.DECISION_THRESHOLD).abs()
+    return int(distance.idxmin())
+
+
+def simulator_widget(container, field: str, label: str, kind: str, step, number_format, original: float):
+    """One simulator input, seeded from the selected transaction."""
+    key = f"sim_{field}"
+    st.session_state.setdefault(key, float(original))
+
+    column = FRAME[field]
+    lower = float(min(column.min(), original))
+    upper = float(max(column.max(), original))
+
+    if kind == "number":
+        return container.number_input(
+            label,
+            min_value=max(lower, 0.0),
+            max_value=upper,
+            step=float(step),
+            key=key,
+            format="%.4f",
+        )
+    return container.slider(
+        label,
+        min_value=lower,
+        max_value=upper,
+        step=float(step),
+        key=key,
+        format=number_format,
+    )
+
+
+def render_simulator() -> None:
+    theme.page_header(
+        "What-If Fraud Simulator",
+        "Change a transaction's characteristics and watch the trained model "
+        "re-score it. A direct read of model behaviour under different inputs.",
+    )
+
+    flagged_ids = FRAME.loc[FRAME["flagged"], "transaction_id"].tolist()
+    default_position = simulator_default_position()
+    default_id = str(FRAME.iloc[default_position]["transaction_id"])
+    options = [default_id] + [value for value in flagged_ids if value != default_id]
+
+    selected = st.selectbox(
+        "Transaction to simulate",
+        options,
+        index=0,
+        help="Flagged synthetic transactions. The default sits closest to the "
+        "decision threshold, where score changes are easiest to see.",
+    )
+
+    if st.session_state.get("sim_transaction") != selected:
+        st.session_state["sim_transaction"] = selected
+        for field, *_ in SIMULATOR_FIELDS:
+            st.session_state.pop(f"sim_{field}", None)
+        st.session_state.pop("sim_hour", None)
+
+    position = position_of(selected)
+    if position is None:
+        st.info("That transaction id is not in the synthetic dataset.")
+        synthetic_footnote()
+        return
+
+    record = FRAME.iloc[position]
+    original_hour = int(pd.Timestamp(record["transaction_time"]).hour)
+    st.session_state.setdefault("sim_hour", original_hour)
+
+    st.caption(
+        f"Baseline: {record['transaction_amount']:,.4f} BTC at "
+        f"{analytics.format_timestamp(record['transaction_time'])}, "
+        f"risk score {record['risk_score']:.1f} "
+        f"({record['risk_category']})."
+    )
+
+    theme.section("Adjust the transaction")
+    left, right = st.columns(2)
+    overrides: dict[str, float] = {}
+
+    for index, (field, label, kind, step, number_format) in enumerate(SIMULATOR_FIELDS):
+        container = left if index % 2 == 0 else right
+        overrides[field] = simulator_widget(
+            container, field, label, kind, step, number_format, float(record[field])
+        )
+
+    overrides["hour"] = right.slider(
+        "Time of day (UTC hour)", 0, 23, key="sim_hour", format="%d"
+    )
+
+    if st.button("Reset to original values"):
+        for field, *_ in SIMULATOR_FIELDS:
+            st.session_state.pop(f"sim_{field}", None)
+        st.session_state.pop("sim_hour", None)
+        st.rerun()
+
+    result = analytics.simulate_what_if(PLATFORM, position, overrides)
+
+    theme.section("Simulation result")
+    columns = st.columns(4)
+    theme.kpi(
+        columns[0],
+        "Original risk score",
+        f"{result['original_probability'] * 100:.1f}",
+        result["original_category"],
+        theme.risk_colour(result["original_category"]),
+    )
+    theme.kpi(
+        columns[1],
+        "Simulated risk score",
+        f"{result['simulated_probability'] * 100:.1f}",
+        result["simulated_category"],
+        theme.risk_colour(result["simulated_category"]),
+    )
+    theme.kpi(
+        columns[2],
+        "Change",
+        f"{result['delta_points']:+.1f} pts",
+        "Simulated minus original",
+        theme.TEAL if result["delta_points"] < 0 else theme.RISK_COLOURS["High"],
+    )
+    theme.kpi(
+        columns[3],
+        "Classification",
+        f"{result['original_category']} → {result['simulated_category']}",
+        "Risk band before and after",
+        theme.risk_colour(result["simulated_category"]),
+    )
+
+    left, right = st.columns([1, 1.3])
+    with left:
+        st.plotly_chart(
+            comparison_bar(
+                result["original_probability"], result["simulated_probability"]
+            ),
+            width="stretch",
+        )
+    with right:
+        st.markdown(
+            f'<div class="ts-panel" style="min-height: 240px;">'
+            f'<div style="font-size: 0.72rem; letter-spacing: 0.08em; '
+            f'text-transform: uppercase; color: {theme.TEXT_FAINT}; '
+            f'font-weight: 700; margin-bottom: 0.5rem;">What changed</div>'
+            f'<div style="color: {theme.TEXT_MUTED}; font-size: 0.92rem; '
+            f'line-height: 1.6;">{result["narrative"]}</div>'
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+
+    if len(result["drivers"]):
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Input": result["drivers"]["label"],
+                    "Original": result["drivers"]["original"].map(
+                        lambda value: f"{value:,.4f}"
+                    ),
+                    "Simulated": result["drivers"]["simulated"].map(
+                        lambda value: f"{value:,.4f}"
+                    ),
+                    "Isolated effect": [
+                        f"{value * 100:+.2f} pts"
+                        for value in result["drivers"]["isolated_effect"]
                     ],
                 }
             ),
             hide_index=True,
+            width="stretch",
         )
         st.caption(
-            "The 157,205 unknown-label transactions are never used as training "
-            "signal. They are scored by the model but have no ground truth."
+            "**Isolated effect** is the simulated probability minus the "
+            "probability with only that input reverted to its original value, so "
+            "it shows what that single change did holding the rest of the "
+            "simulation fixed."
         )
 
-    st.subheader("Transactions over time")
-    frame = pd.DataFrame(
-        {
-            "time step": time_steps,
-            "label": [loaders.LABEL_NAMES[int(v)] for v in y],
-        }
+    st.warning(
+        "Changing an input and seeing the score move shows how **this model** "
+        "responds. It is not evidence that the characteristic causes fraud, and "
+        "the synthetic data was generated with overlapping classes precisely so "
+        "that simple rules do not separate them."
     )
-    pivot = (
-        frame.groupby(["time step", "label"], observed=True)
-        .size()
-        .unstack(fill_value=0)
-        .reindex(columns=["Licit", "Illicit", "Unknown"], fill_value=0)
-    )
-    fig = go.Figure()
-    for name, colour in (("Licit", LABEL_COLOURS[0]), ("Illicit", LABEL_COLOURS[1]), ("Unknown", LABEL_COLOURS[2])):
-        fig.add_trace(
-            go.Bar(
-                x=pivot.index,
-                y=pivot[name],
-                name=name,
-                marker_color=colour,
-                hovertemplate="time step %{x}<br>%{y:,} transactions<extra></extra>",
-            )
-        )
-    fig.add_vline(
-        x=SPLIT_BOUNDARY - 0.5,
-        line=dict(color="#1c1c1c", dash="dash", width=1.5),
-        annotation_text="train | test split",
-        annotation_position="top",
-    )
-    fig.update_layout(
-        template="plotly_white",
-        barmode="stack",
-        height=380,
-        margin=dict(l=10, r=10, t=40, b=10),
-        xaxis_title="time step (1 = earliest)",
-        yaxis_title="transactions",
-        legend=dict(orientation="h", yanchor="bottom", y=1.0, x=0),
-    )
-    st.plotly_chart(fig)
-    st.caption(
-        "Illicit volume changes sharply across time steps, which is why a "
-        "time-based split matters: the model is always evaluated on later "
-        "transactions than it was trained on."
-    )
+    synthetic_footnote()
 
 
 # ---------------------------------------------------------------------------
-# Model performance (stored results only)
+# Live Alert Center
 # ---------------------------------------------------------------------------
-with performance_tab:
-    st.subheader("Stored evaluation results")
-    results = get_results()
-    available = {name: m for name, m in results.items() if m is not None}
+def render_alerts() -> None:
+    pool = PLATFORM["alert_pool"]
+    st.session_state.setdefault("alert_cursor", INITIAL_ALERTS)
+    st.session_state.setdefault("alert_status", {})
+    status_map: dict[str, str] = st.session_state["alert_status"]
 
-    if not available:
-        st.error(
-            "No stored results found. Generate them with "
-            "`python -m src.training.baseline` and `python -m src.graph.graphsage`."
-        )
-    else:
-        for name, metrics in results.items():
-            if metrics is None:
-                st.warning(f"No stored report for {name} (results file missing).")
+    theme.page_header(
+        "Live Alert Center",
+        "A simulated alert stream: flagged synthetic transactions replayed in "
+        "timestamp order, with triage status you control.",
+    )
 
-        rows = []
-        for key, label in METRIC_ROWS:
-            row = {"metric": label}
-            for name in ("Random Forest", "GraphSAGE"):
-                metrics = results.get(name)
-                row[name] = f"{metrics[key]:.2%}" if metrics else "n/a"
-            if all(results.get(name) for name in ("Random Forest", "GraphSAGE")):
-                row["difference"] = (
-                    f"{(results['Random Forest'][key] - results['GraphSAGE'][key]) * 100:+.1f} pts"
-                )
-            else:
-                row["difference"] = "n/a"
-            rows.append(row)
+    controls = st.columns([1, 1, 0.8, 0.7])
+    severities = controls[0].multiselect(
+        "Severity", list(analytics.RISK_CATEGORIES), default=[], key="alert_severities"
+    )
+    statuses = controls[1].multiselect(
+        "Status", list(analytics.ALERT_STATUSES), default=[], key="alert_statuses"
+    )
 
-        comparison = pd.DataFrame(rows)
-        st.dataframe(comparison, hide_index=True)
+    cursor = int(st.session_state["alert_cursor"])
+    if controls[2].button("Advance simulation", width="stretch"):
+        cursor = min(cursor + ALERT_BATCH, len(pool))
+        st.session_state["alert_cursor"] = cursor
+    if controls[3].button("Reset feed", width="stretch"):
+        cursor = INITIAL_ALERTS
+        st.session_state["alert_cursor"] = cursor
+        status_map.clear()
 
-        fig = go.Figure()
-        for name, colour in (("Random Forest", "#1c7ed6"), ("GraphSAGE", "#f08c00")):
-            if name not in available:
-                continue
-            fig.add_trace(
-                go.Bar(
-                    name=name,
-                    x=[label for _, label in METRIC_ROWS],
-                    y=[available[name][key] for key, _ in METRIC_ROWS],
-                    marker_color=colour,
-                    text=[f"{available[name][key]:.1%}" for key, _ in METRIC_ROWS],
-                    textposition="outside",
-                )
-            )
-        fig.update_layout(
-            template="plotly_white",
-            barmode="group",
-            height=380,
-            margin=dict(l=10, r=10, t=30, b=10),
-            yaxis=dict(title="score", range=[0, 1.05]),
-            legend=dict(orientation="h", yanchor="bottom", y=1.0, x=0),
-        )
-        st.plotly_chart(fig)
+    alerts = analytics.visible_alerts(pool, cursor)
+    counts = analytics.alert_counts(alerts, status_map)
 
-        columns = st.columns(max(len(available), 1))
-        for column, (name, metrics) in zip(columns, available.items()):
-            with column:
-                st.plotly_chart(confusion_figure(metrics, f"{name} (test period)"))
+    columns = st.columns(4)
+    theme.kpi(columns[0], "Alerts in feed", f"{counts['total']:,}", f"of {len(pool):,} flagged", theme.BLUE)
+    theme.kpi(columns[1], "New", f"{counts['new']:,}", "Awaiting triage", theme.TEAL)
+    theme.kpi(
+        columns[2],
+        "Under investigation",
+        f"{counts['under_investigation']:,}",
+        "Assigned to a reviewer",
+        theme.RISK_COLOURS["Medium"],
+    )
+    theme.kpi(columns[3], "Resolved", f"{counts['resolved']:,}", "Closed", theme.INDIGO)
 
+    if len(alerts):
         st.caption(
-            "Both models were evaluated on the same 16,670 labelled test "
-            "transactions (time steps 35-49). These numbers are read from "
-            "`results/baseline_results.txt` and `results/graphsage_results.txt`; "
-            "the dashboard does not recompute or adjust them."
+            "Simulation clock: "
+            f"{analytics.format_timestamp(alerts['alert_time'].max())} · "
+            f"{counts['critical']:,} critical and {counts['high']:,} high-severity "
+            "alerts in the feed."
         )
-        if available:
-            test_n = sum(
-                available[name].get("true_positives", 0)
-                + available[name].get("false_positives", 0)
-                + available[name].get("false_negatives", 0)
-                + available[name].get("true_negatives", 0)
-                for name in available
-            )
-            st.caption(f"Confusion matrices above contain {format_int(test_n // max(len(available), 1))} test transactions per model.")
 
+    filtered = analytics.filter_alerts(alerts, severities, statuses, status_map)
 
-# ---------------------------------------------------------------------------
-# Risk scoring
-# ---------------------------------------------------------------------------
-with scoring_tab:
-    st.subheader("Transaction risk scoring")
+    if not len(filtered):
+        st.info(
+            "No alerts match the current filters. Widen the severity or status "
+            "filter, or advance the simulation to bring in more transactions."
+        )
+        synthetic_footnote()
+        return
+
+    st.dataframe(
+        pd.DataFrame(
+            {
+                "Alert": filtered["alert_id"],
+                "Transaction": filtered["transaction_id"],
+                "Raised at": filtered["alert_time"].dt.strftime("%Y-%m-%d %H:%M"),
+                "Amount (BTC)": filtered["amount_btc"].round(4),
+                "Severity": filtered["severity"],
+                "Risk score": filtered["risk_score"].round(1),
+                "Profile": filtered["transaction_profile"],
+                "Status": filtered["status"],
+            }
+        ),
+        hide_index=True,
+        width="stretch",
+        height=300,
+    )
+
+    labels = {
+        row.alert_id: (
+            f"{row.alert_id} · {row.severity} · {row.transaction_id} · "
+            f"{analytics.format_timestamp(row.alert_time)}"
+        )
+        for row in filtered.itertuples()
+    }
+    options = filtered["alert_id"].tolist()
+    if st.session_state.get("alert_selected") not in options:
+        st.session_state["alert_selected"] = options[0]
+
+    theme.section("Triage the selected alert")
+    selected = st.selectbox(
+        "Selected alert",
+        options,
+        key="alert_selected",
+        format_func=lambda alert_id: labels.get(alert_id, alert_id),
+    )
+
+    row = filtered.loc[filtered["alert_id"] == selected].iloc[0]
+    current_status = status_map.get(selected, analytics.ALERT_STATUSES[0])
+
+    columns = st.columns(4)
+    theme.kpi(columns[0], "Severity", row["severity"], row["transaction_id"], theme.risk_colour(row["severity"]))
+    theme.kpi(columns[1], "Risk score", f"{row['risk_score']:.1f}", f"{row['probability']:.1%} probability", theme.risk_colour(row["severity"]))
+    theme.kpi(columns[2], "Amount", f"{row['amount_btc']:,.4f} BTC", row["transaction_profile"], theme.BLUE)
+    theme.kpi(columns[3], "Status", current_status, "Stored in this session", theme.INDIGO)
+
+    actions = st.columns(3)
+    if actions[0].button("Mark under investigation", width="stretch"):
+        status_map[selected] = "Under Investigation"
+        st.rerun()
+    if actions[1].button("Resolve", width="stretch"):
+        status_map[selected] = "Resolved"
+        st.rerun()
+    if actions[2].button("Reopen as new", width="stretch"):
+        status_map[selected] = "New"
+        st.rerun()
+
     st.caption(
-        "The saved Random Forest (`models/random_forest.joblib`) scores the "
-        "165 anonymised transaction features. The dataset label, when it "
-        "exists, is shown separately as ground truth - it is never an input."
+        "Statuses live in Streamlit session state for this browser session. "
+        "Nothing is written to disk and no external monitoring service is "
+        "involved. To investigate the transaction behind an alert, open "
+        "**Transaction Investigation** and search for its id."
+    )
+    synthetic_footnote()
+
+
+# ---------------------------------------------------------------------------
+# Model Intelligence
+# ---------------------------------------------------------------------------
+def render_model_intelligence() -> None:
+    metrics = PLATFORM["metrics"]
+    matrix = np.asarray(PLATFORM["confusion_matrix"])
+    true_negative, false_positive, false_negative, true_positive = matrix.ravel()
+
+    theme.page_header(
+        "Model Intelligence",
+        "Measured performance of the synthetic Random Forest on its held-out "
+        "split, plus the diagnostics behind the score.",
     )
 
-    if not loaders.MODEL_PATH.exists():
-        st.error(
-            "`models/random_forest.joblib` is missing, so scoring is disabled. "
-            "Create it with:\n\n```\npython -m src.training.baseline\n```"
-        )
-    else:
-        raw_txid = st.text_input(
-            "Transaction id",
-            placeholder="e.g. 230425980",
-            help="Any of the 203,769 transaction ids in the Elliptic dataset. "
-            "Press Enter to score it.",
-        )
+    columns = st.columns(6)
+    theme.kpi(columns[0], "Precision", f"{metrics['precision']:.1%}", "Fraud class", theme.BLUE)
+    theme.kpi(columns[1], "Recall", f"{metrics['recall']:.1%}", "Fraud class", theme.TEAL)
+    theme.kpi(columns[2], "F1-score", f"{metrics['f1_score']:.1%}", "Fraud class", theme.INDIGO)
+    theme.kpi(columns[3], "PR-AUC", f"{metrics['average_precision_pr_auc']:.3f}", "Average precision", theme.INDIGO)
+    theme.kpi(columns[4], "ROC-AUC", f"{metrics['roc_auc']:.3f}", "Threshold-free", theme.INDIGO)
+    theme.kpi(columns[5], "Accuracy", f"{metrics['accuracy']:.2%}", "All classes", theme.BLUE)
 
-        node = None
-        if raw_txid.strip():
-            node, error = loaders.resolve_txid(raw_txid, txid_lookup)
-            if error:
-                st.error(error)
-
-        if node is None:
-            st.info(
-                "Enter a transaction id above, or pick one from the "
-                "**Suspicious transactions** tab and paste its id here."
-            )
-        else:
-            model = get_model()
-            transaction = data.x[node].cpu().numpy().reshape(1, -1)
-            probability = float(model.predict_proba(transaction)[0, loaders.ILLICIT])
-            band, band_colour = loaders.risk_band(probability)
-            observed = int(y[node])
-
-            left, mid, right, far = st.columns(4)
-            left.metric("Fraud score", f"{probability:.4f}")
-            mid.metric("Risk band", band)
-            right.metric("Dataset label", loaders.LABEL_NAMES[observed])
-            far.metric("Time step", f"{int(time_steps[node])}")
-
-            if observed == loaders.UNKNOWN:
-                st.caption(
-                    f"txId `{format_int(tx_ids[node])}` has **no ground-truth label** "
-                    "in the Elliptic dataset. The score is the model's estimate only."
-                )
-            else:
-                st.caption(
-                    f"txId `{format_int(tx_ids[node])}` is labelled "
-                    f"**{loaders.LABEL_NAMES[observed]}** by the dataset publishers "
-                    f"({split_name(node, train_mask, test_mask)})."
-                )
-
-            st.markdown(
-                f"<div style='padding:0.6rem 0.9rem;border-left:6px solid {band_colour};"
-                f"background:rgba(0,0,0,0.03);border-radius:4px;'>"
-                f"<strong>{band} risk</strong> &nbsp;·&nbsp; fraud probability "
-                f"{probability:.2%} &nbsp;·&nbsp; degree "
-                f"{len(get_adjacency().get(node, ()))} payment connections</div>",
-                unsafe_allow_html=True,
-            )
-
-            st.subheader("Why this transaction was flagged")
-            st.caption(
-                "Start from the Random Forest's global feature importance, then "
-                "measure how much each of those features moves *this* score: the "
-                "feature is set to its training median and the probability is "
-                "recomputed. This is an occlusion attribution computed from the "
-                "saved model - SHAP is not installed, so no SHAP values are shown."
-            )
-
-            importances = get_importances()
-            top_features = importances.head(6)["index"].tolist()
-            train_x, _ = get_training_reference()
-            medians = np.median(train_x, axis=0)
-
-            attribution = loaders.occlusion_attribution(
-                model, transaction, medians, top_features
-            )
-            attribution["kind"] = [
-                loaders.feature_kind(int(name[1:]) - 1) for name in attribution["feature"]
-            ]
-            attribution["value"] = [float(transaction[0, i]) for i in top_features]
-            attribution["training median"] = [float(medians[i]) for i in top_features]
-            attribution["percentile in training"] = [
-                f"{loaders.feature_percentile(train_x[:, i], float(transaction[0, i])):.1%}"
-                for i in top_features
-            ]
-            attribution["effect"] = np.where(
-                attribution["delta"] > 0.01,
-                "pushes score up",
-                np.where(attribution["delta"] < -0.01, "pushes score down", "little effect"),
-            )
-            attribution = attribution.rename(
-                columns={
-                    "feature": "feature",
-                    "delta": "score drop if neutralised",
-                    "neutralised_score": "score with feature at median",
-                }
-            )
-            if attribution.empty:
-                st.warning(
-                    "`models/rf_feature_importance.csv` is missing, so per-feature "
-                    "attribution is unavailable. Regenerate it with "
-                    "`python -m src.training.baseline`."
-                )
-            st.dataframe(
-                attribution[
-                    [
-                        "feature",
-                        "kind",
-                        "value",
-                        "percentile in training",
-                        "score drop if neutralised",
-                        "effect",
-                    ]
-                ].round(4),
-                hide_index=True,
-            )
-
-            st.info(
-                "The Elliptic features are anonymised by the dataset publishers "
-                f"({loaders.NUM_LOCAL_FEATURES} local transaction features, "
-                f"{loaders.NUM_FEATURES - loaders.NUM_LOCAL_FEATURES} aggregated "
-                "neighbourhood features). This explains *which* feature drove the "
-                "alert and how unusual its value is - it does not tell you a "
-                "business reason, and the dataset does not provide one."
-            )
-
-
-# ---------------------------------------------------------------------------
-# Suspicious transactions
-# ---------------------------------------------------------------------------
-with suspicious_tab:
-    st.subheader("Suspicious transaction highlights")
     st.caption(
-        "Ranked by the saved Random Forest's fraud score. Transactions the model "
-        "was trained on (labelled, time steps 1-34) are excluded so the list is "
-        "not dominated by in-sample fits."
+        f"Measured on {PLATFORM['test_rows']:,} held-out transactions "
+        f"({int(np.asarray(PLATFORM['test_targets']).sum()):,} fraudulent by "
+        f"construction) from an 80/20 stratified split with seed "
+        f"{PLATFORM['bundle']['random_seed']}. The model saw the other "
+        f"{PLATFORM['train_rows']:,} rows during training."
     )
 
-    controls = st.columns([2, 2, 2])
-    scope = controls[0].radio(
-        "Scope",
-        ("Unlabelled only", "Labelled only", "All non-training transactions"),
-        index=0,
-    )
-    limit = controls[1].slider("Transactions to show", 10, 50, 20, step=5)
-    sort_choice = controls[2].radio("Order", ("Highest score", "Lowest score"), index=0)
+    theme.section("Confusion matrix and class breakdown")
+    left, right = st.columns([1, 1])
 
-    highlights = highlight_table(
-        scores, y, time_steps, tx_ids, train_mask, test_mask, scope, limit
-    )
-
-    if highlights.empty:
-        st.warning("No transactions match this scope.")
-    else:
-        if sort_choice == "Lowest score":
-            highlights = highlights.sort_values("fraud score").reset_index(drop=True)
-
-        st.dataframe(
-            highlights,
-            hide_index=True,
-            column_config={
-                "fraud score": st.column_config.ProgressColumn(
-                    "fraud score", min_value=0.0, max_value=1.0, format="%.4f"
-                ),
-            },
-        )
-
-        high_risk = int((highlights["risk band"] == "Critical").sum())
-        labelled = highlights[highlights["dataset label"] != "Unknown"]
-        st.caption(
-            f"{high_risk} of these {len(highlights)} transactions fall in the "
-            "Critical band (score ≥ 0.80). "
-            + (
-                f"{len(labelled)} of them carry a dataset label; the rest are "
-                "unlabelled and are model hypotheses, not confirmed fraud."
-                if len(labelled) < len(highlights)
-                else "All of them carry a dataset label."
-            )
-        )
-
-    st.subheader("Score distribution across the whole graph")
-    st.plotly_chart(score_distribution_figure(scores, y))
-    st.caption(
-        "Scores are computed for every transaction, including unlabelled ones. "
-        "The overlap between the green and red curves is where false positives "
-        "and missed fraud come from."
-    )
-
-
-# ---------------------------------------------------------------------------
-# Network
-# ---------------------------------------------------------------------------
-with network_tab:
-    st.subheader("Transaction network")
-    st.caption(
-        "Neighbourhood built from the real Elliptic payment edges around a focus "
-        "transaction. No edge is invented: every line is a payment flow that "
-        "exists in `elliptic_txs_edgelist.csv`."
-    )
-
-    candidates = highlight_table(
-        scores, y, time_steps, tx_ids, train_mask, test_mask,
-        "All non-training transactions", 25,
-    )
-
-    left, right = st.columns([3, 2])
     with left:
-        options = candidates["node"].tolist() if not candidates.empty else []
-        labels = [
-            f"{format_int(row['txId'])} · score {row['fraud score']:.3f} · "
-            f"{row['dataset label'].lower()} · step {row['time step']}"
-            for _, row in candidates.iterrows()
-        ]
-        if options:
-            choice = st.selectbox(
-                "Focus transaction (top-scoring non-training transactions)",
-                options=options,
-                format_func=lambda node: labels[options.index(node)],
+        figure = go.Figure(
+            go.Heatmap(
+                z=matrix,
+                x=["Predicted legitimate", "Predicted fraudulent"],
+                y=["Actually legitimate", "Actually fraudulent"],
+                colorscale=[[0.0, theme.SURFACE], [1.0, theme.BLUE]],
+                text=[[f"{int(value):,}" for value in row] for row in matrix],
+                texttemplate="%{text}",
+                textfont=dict(size=16, color=theme.TEXT),
+                showscale=False,
+                hovertemplate="%{y} → %{x}<br>%{z:,} transactions<extra></extra>",
             )
-        else:
-            choice = 0
-            st.warning("No candidate transactions available.")
-
-        custom = st.text_input(
-            "…or enter a transaction id",
-            placeholder="230425980",
-            key="network_txid",
         )
-        if custom.strip():
-            custom_node, custom_error = loaders.resolve_txid(custom, txid_lookup)
-            if custom_error:
-                st.error(custom_error)
-            else:
-                choice = custom_node
-
-        depth = st.slider("Neighbourhood depth", 1, 3, 2)
-        max_nodes = st.slider("Maximum nodes displayed", 20, 150, 60, step=10)
+        figure.update_yaxes(autorange="reversed")
+        st.plotly_chart(theme.styled(figure, height=320), width="stretch")
 
     with right:
-        colour_mode = st.radio(
-            "Colour nodes by",
-            ("Dataset label (ground truth)", "Model risk band (prediction)"),
-            index=0,
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Outcome": [
+                        "True negatives",
+                        "False positives",
+                        "False negatives",
+                        "True positives",
+                    ],
+                    "Meaning": [
+                        "Legitimate, scored legitimate",
+                        "Legitimate, flagged as fraud",
+                        "Fraud, missed by the model",
+                        "Fraud, correctly flagged",
+                    ],
+                    "Transactions": [
+                        int(true_negative),
+                        int(false_positive),
+                        int(false_negative),
+                        int(true_positive),
+                    ],
+                }
+            ),
+            hide_index=True,
+            width="stretch",
         )
-        st.markdown(
-            "**Reading the graph**\n"
-            "- Edges are real payment flows; direction is not drawn, the layout "
-            "is undirected.\n"
-            "- Dataset-label colours are the publishers' ground truth.\n"
-            "- Model colours are the Random Forest's estimate, including for "
-            "unlabelled transactions.\n"
-            "- The layout is a deterministic spring layout of the shown "
-            "subgraph - node positions carry no meaning."
-        )
-
-    edge_src, edge_dst = get_edge_arrays()
-    order, edges, truncated = loaders.ego_subgraph(
-        get_adjacency(), edge_src, edge_dst, int(choice), depth, max_nodes
-    )
-    st.plotly_chart(
-        network_figure(
-            order, edges, scores, y, time_steps, tx_ids, int(choice), colour_mode
-        )
-    )
-
-    stats = st.columns(4)
-    stats[0].metric("Nodes shown", format_int(len(order)))
-    stats[1].metric("Edges shown", format_int(len(edges)))
-    stats[2].metric("Graph nodes", format_int(data.num_nodes))
-    stats[3].metric("Graph edges", format_int(data.num_edges))
-    if truncated:
-        st.warning(
-            f"The neighbourhood was cut at {max_nodes} nodes. Reduce depth or "
-            "raise the node limit to see more of it."
+        st.caption(
+            f"At the {analytics.DECISION_THRESHOLD:.2f} threshold the model "
+            f"catches {int(true_positive):,} of "
+            f"{int(true_positive + false_negative):,} fraudulent transactions and "
+            f"raises {int(false_positive):,} false alarms."
         )
 
-    st.caption(
-        "Subgraph limited for performance: breadth-first search from the focus "
-        "transaction, capped by depth and node count."
-    )
+    theme.section("Evaluation curves")
+    left, right = st.columns(2)
 
-    with st.expander("Transactions in the current view"):
-        view = pd.DataFrame(
-            {
-                "txId": tx_ids[order].astype("int64"),
-                "node": np.asarray(order, dtype="int64"),
-                "time step": time_steps[order].astype("int16"),
-                "dataset label": [loaders.LABEL_NAMES[int(y[n])] for n in order],
-                "fraud score": np.round(scores[order].astype(float), 4),
-                "risk band": [loaders.risk_band(float(scores[n]))[0] for n in order],
-                "focus": ["yes" if n == int(choice) else "" for n in order],
-            }
-        )
-        st.dataframe(view, hide_index=True)
-
-# ---------------------------------------------------------------------------
-# Synthetic model evaluation (separate from the Elliptic model)
-# ---------------------------------------------------------------------------
-with synthetic_tab:
-    st.subheader("Synthetic fraud model evaluation")
-    st.caption(
-        "A separate Random Forest trained and evaluated on TrustShield's "
-        "synthetic transaction dataset. These results are not comparable to "
-        "the Elliptic model results above."
-    )
-
-    try:
-        demo = get_synthetic_evaluation()
-    except (FileNotFoundError, KeyError, ValueError, ImportError) as exc:
-        st.error(
-            f"Synthetic evaluation artifacts are unavailable: {exc}\n\n"
-            "Generate the synthetic dataset and model locally using the "
-            "scripts in `src/training/`."
-        )
-    else:
-        metrics = demo["metrics"]
-        metric_columns = st.columns(5)
-        metric_items = (
-            ("Precision", metrics["precision"]),
-            ("Recall", metrics["recall"]),
-            ("F1-score", metrics["f1_score"]),
-            ("PR-AUC", metrics["average_precision_pr_auc"]),
-            ("ROC-AUC", metrics["roc_auc"]),
-        )
-        for column, (label, value) in zip(metric_columns, metric_items):
-            column.metric(label, f"{value:.2%}")
-
-        accuracy_col, sample_col, model_col = st.columns(3)
-        accuracy_col.metric("Accuracy", f"{metrics['accuracy']:.2%}")
-        sample_col.metric("Synthetic transactions", format_int(demo["total_rows"]))
-        model_col.metric("Held-out test rows", format_int(demo["test_rows"]))
-
-        left, right = st.columns(2)
-        with left:
-            st.plotly_chart(
-                confusion_figure(
-                    {
-                        "true_negatives": int(demo["confusion_matrix"][0, 0]),
-                        "false_positives": int(demo["confusion_matrix"][0, 1]),
-                        "false_negatives": int(demo["confusion_matrix"][1, 0]),
-                        "true_positives": int(demo["confusion_matrix"][1, 1]),
-                    },
-                    "Synthetic test-set confusion matrix",
-                ),
-                width="stretch",
+    with left:
+        roc = PLATFORM["roc"]
+        figure = go.Figure()
+        figure.add_trace(
+            go.Scatter(
+                x=roc["fpr"],
+                y=roc["tpr"],
+                mode="lines",
+                line=dict(color=theme.TEAL, width=2),
+                name="ROC",
+                hovertemplate="FPR %{x:.3f}<br>TPR %{y:.3f}<extra></extra>",
             )
-        with right:
-            st.markdown("**Dataset composition**")
-            st.dataframe(
-                pd.DataFrame(
-                    {
-                        "Class": ["Legitimate", "Fraudulent"],
-                        "Transactions": [
-                            demo["legit_rows"],
-                            demo["fraud_rows"],
-                        ],
-                        "Share": [
-                            demo["legit_rows"] / demo["total_rows"],
-                            demo["fraud_rows"] / demo["total_rows"],
-                        ],
-                    }
-                ).assign(Share=lambda table: table["Share"].map(lambda value: f"{value:.2%}")),
-                hide_index=True,
-                width="stretch",
+        )
+        figure.add_trace(
+            go.Scatter(
+                x=[0, 1],
+                y=[0, 1],
+                mode="lines",
+                line=dict(color=theme.TEXT_FAINT, width=1, dash="dot"),
+                name="Chance",
+                hoverinfo="skip",
             )
-            st.caption(
-                f"Random Forest · {len(demo['bundle']['model'].estimators_)} "
-                f"estimators · seed {demo['bundle']['random_seed']} · "
-                f"{'saved artifact' if demo['source'] == 'disk' else 'regenerated in this session'} "
-                f"· trained {demo['bundle']['trained_at_utc']}."
-            )
+        )
+        figure.update_layout(
+            title=f"ROC curve · AUC {metrics['roc_auc']:.3f}", showlegend=False
+        )
+        figure.update_xaxes(title="False positive rate")
+        figure.update_yaxes(title="True positive rate")
+        st.plotly_chart(theme.styled(figure, height=340), width="stretch")
 
-        st.subheader("Feature importance")
-        importance = demo["importance"].head(13).sort_values("importance")
-        importance_figure = go.Figure(
+    with right:
+        pr = PLATFORM["pr"]
+        figure = go.Figure()
+        figure.add_trace(
+            go.Scatter(
+                x=pr["recall"],
+                y=pr["precision"],
+                mode="lines",
+                line=dict(color=theme.BLUE, width=2),
+                name="Precision-recall",
+                hovertemplate="Recall %{x:.3f}<br>Precision %{y:.3f}<extra></extra>",
+            )
+        )
+        figure.update_layout(
+            title=f"Precision-recall · AP {metrics['average_precision_pr_auc']:.3f}",
+            showlegend=False,
+        )
+        figure.update_xaxes(title="Recall")
+        figure.update_yaxes(title="Precision")
+        st.plotly_chart(theme.styled(figure, height=340), width="stretch")
+
+    theme.section("Score separation and feature importance")
+    left, right = st.columns([1, 1])
+
+    with left:
+        targets = np.asarray(PLATFORM["test_targets"])
+        probabilities = np.asarray(PLATFORM["test_probabilities"])
+        figure = go.Figure()
+        for label, mask, colour in (
+            ("Actually legitimate", targets == 0, theme.TEAL),
+            ("Actually fraudulent", targets == 1, theme.RISK_COLOURS["Critical"]),
+        ):
+            figure.add_trace(
+                go.Histogram(
+                    x=probabilities[mask],
+                    name=label,
+                    marker_color=colour,
+                    nbinsx=40,
+                    opacity=0.8,
+                    hovertemplate="%{x:.2f} · %{y} transactions<extra>"
+                    + label
+                    + "</extra>",
+                )
+            )
+        figure.update_layout(barmode="overlay", title="Held-out score separation")
+        figure.update_xaxes(title="Fraud probability")
+        figure.update_yaxes(title="Transactions")
+        st.plotly_chart(theme.styled(figure, height=360), width="stretch")
+
+    with right:
+        importance = PLATFORM["importance"].head(12).iloc[::-1]
+        figure = go.Figure(
             go.Bar(
-                x=importance["importance"],
-                y=importance["feature"],
+                x=importance.to_numpy(),
+                y=[analytics.FEATURE_LABELS.get(name, name) for name in importance.index],
                 orientation="h",
-                marker_color="#4c78a8",
-                text=importance["importance"].map(lambda value: f"{value:.3f}"),
+                marker_color=theme.INDIGO,
+                text=[f"{value:.3f}" for value in importance.to_numpy()],
                 textposition="outside",
+                textfont=dict(color=theme.TEXT),
+                hovertemplate="%{y}: %{x:.4f}<extra></extra>",
             )
         )
-        importance_figure.update_layout(
-            template="plotly_white",
-            height=480,
-            margin=dict(l=10, r=55, t=25, b=10),
-            xaxis_title="Feature importance",
-            yaxis_title="",
-        )
-        st.plotly_chart(importance_figure, width="stretch")
-
-        st.warning(
-            "**Research/demo limitation:** These metrics describe performance "
-            "on an artificially generated dataset with patterns designed into "
-            "its class distributions. They do not establish real-world Bitcoin "
-            "fraud detection accuracy or generalisation to live transactions."
+        figure.update_layout(title="Global feature importance", showlegend=False)
+        figure.update_xaxes(title="Impurity-based importance")
+        figure.update_yaxes(title="")
+        st.plotly_chart(
+            theme.styled(figure, height=360, margin=dict(l=10, r=55, t=40, b=10)),
+            width="stretch",
         )
 
+    theme.section("Dataset and model facts")
+    left, right = st.columns([1, 1])
 
-st.divider()
-st.caption(
-    "TrustShield · Elliptic Bitcoin dataset · Random Forest trained by "
-    "`src/training/baseline.py` · GraphSAGE results read from stored reports, "
-    "never retrained here · transductive evaluation, not a live detection system."
-)
+    with left:
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Class": ["Legitimate", "Fraudulent"],
+                    "Transactions": [PLATFORM["legit_rows"], PLATFORM["fraud_rows"]],
+                    "Share": [
+                        f"{PLATFORM['legit_rows'] / PLATFORM['total_rows']:.2%}",
+                        f"{PLATFORM['fraud_rows'] / PLATFORM['total_rows']:.2%}",
+                    ],
+                    "In held-out split": [
+                        int((targets == 0).sum()),
+                        int((targets == 1).sum()),
+                    ],
+                }
+            ),
+            hide_index=True,
+            width="stretch",
+        )
+
+    with right:
+        bundle = PLATFORM["bundle"]
+        st.dataframe(
+            pd.DataFrame(
+                {
+                    "Setting": [
+                        "Model",
+                        "Estimators",
+                        "Max depth",
+                        "Class weight",
+                        "Random seed",
+                        "Decision threshold",
+                        "Training rows",
+                        "Held-out rows",
+                        "Artifact source",
+                        "Trained at (UTC)",
+                    ],
+                    "Value": [
+                        "RandomForestClassifier",
+                        f"{len(bundle['model'].estimators_)}",
+                        "14",
+                        "balanced_subsample",
+                        f"{bundle['random_seed']}",
+                        f"{analytics.DECISION_THRESHOLD:.2f}",
+                        f"{PLATFORM['train_rows']:,}",
+                        f"{PLATFORM['test_rows']:,}",
+                        "saved artifact"
+                        if PLATFORM["source"] == "disk"
+                        else "regenerated in this session",
+                        bundle["trained_at_utc"],
+                    ],
+                }
+            ),
+            hide_index=True,
+            width="stretch",
+        )
+
+    st.warning(
+        "**Synthetic evaluation only.** These metrics describe a Random Forest "
+        "on a generated dataset whose fraudulent scenarios were designed to be "
+        "detectable with deliberate overlap. They are not real-world Bitcoin "
+        "fraud detection performance, and the dataset contains no real "
+        "transactions."
+    )
+    synthetic_footnote()
+
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+if page == "Command Center":
+    render_command_center()
+elif page == "Transaction Investigation":
+    render_investigation()
+elif page == "Fraud Network":
+    render_network()
+elif page == "What-If Simulator":
+    render_simulator()
+elif page == "Live Alert Center":
+    render_alerts()
+else:
+    render_model_intelligence()

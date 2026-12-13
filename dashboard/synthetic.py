@@ -1,9 +1,8 @@
-"""Synthetic-demo pipeline for the TrustShield dashboard.
+"""The single synthetic pipeline behind the TrustShield platform.
 
-The Synthetic Demo mode has to run on a machine that has none of the restricted
-Elliptic artifacts: on Streamlit Community Cloud there is no dataset, no saved
-model and no score cache. Rather than shipping a second, simplified mock, this
-module rebuilds the demo from the training scripts' own code:
+The deployed app has to run on a machine that has no dataset and no saved model,
+so rather than shipping a second, simplified mock this module rebuilds the demo
+from the training scripts' own code:
 
 * ``generate_synthetic_data.build_synthetic_dataset`` generates the dataset with
   the committed seed (42) and record count (10,000),
@@ -59,6 +58,7 @@ def evaluate_bundle(bundle: dict, frame: pd.DataFrame) -> dict:
 
     return {
         "bundle": bundle,
+        "frame": frame,
         "metrics": evaluation["metrics"],
         "confusion_matrix": evaluation["confusion_matrix"],
         "importance": pd.DataFrame(

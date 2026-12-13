@@ -1,12 +1,10 @@
-# TrustShield dashboard dependencies.
+# TrustShield - Synthetic Fraud Intelligence Platform (ByteBloom).
 #
-# This is the file Streamlit Community Cloud installs, so it holds only what the
-# deployed app needs: the Synthetic Demo trains its Random Forest at startup and
-# never touches PyTorch or the licensed Elliptic dataset. Versions are pinned to
-# the stack this project was built and tested with.
-#
-# Elliptic Research mode needs the extras in requirements-elliptic.txt as well:
-#     pip install -r requirements-elliptic.txt
+# This is the complete dependency set for the deployed application and the one
+# Streamlit Community Cloud installs. The app trains its Random Forest at
+# startup from the synthetic generator, so it needs no dataset, no model file
+# and no deep-learning stack. Versions are pinned to the stack this project was
+# built and tested with.
 
 streamlit==1.68.0
 plotly==7.2.0

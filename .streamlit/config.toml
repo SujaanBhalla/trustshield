@@ -1,13 +1,19 @@
-# Shared Streamlit configuration for TrustShield.
-# Community Cloud reads this file from the repository root.
+# Shared Streamlit configuration for TrustShield (ByteBloom).
+# Streamlit Community Cloud reads this file from the repository root.
 
 [theme]
-base = "light"
-primaryColor = "#1c7ed6"
-backgroundColor = "#ffffff"
-secondaryBackgroundColor = "#f4f6f8"
-textColor = "#1c1c1c"
+base = "dark"
+primaryColor = "#2dd4bf"
+backgroundColor = "#070d18"
+secondaryBackgroundColor = "#0e1a2d"
+textColor = "#e8eefc"
 font = "sans serif"
 
 [browser]
 gatherUsageStats = false
+
+[server]
+headless = true
+
+[client]
+toolbarMode = "minimal"
